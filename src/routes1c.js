@@ -630,7 +630,8 @@ router.get('/api/provider/requests', providerOnly, asyncRoute(async (req, res) =
 
 const DEPOSIT = {
   none: [],
-  due: ['sent'],
+  // العربون يُقبض نقداً أحياناً، فيسجّل المزوّد/المدير «paid» مباشرة من due.
+  due: ['sent', 'paid'],
   sent: ['paid', 'refunded'],
   paid: ['refunded'],
   refunded: [],
