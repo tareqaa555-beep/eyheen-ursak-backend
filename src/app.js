@@ -155,6 +155,7 @@ const BOOKING_SELECT = `
          b.pack,
          b.event_type,
          b.occasion,
+         b.requirements_json,
          b.price,
          b.payment_status,
          b.notice,
@@ -193,6 +194,7 @@ function bookingJson(row) {
     pack: row.pack,
     event_type: row.event_type,
     occasion: row.occasion || 'عرس',
+    requirements: parseRequirements(row.requirements_json),
     price: row.price,
     payment_status: row.payment_status,
     notice: row.notice,
@@ -206,6 +208,16 @@ function bookingJson(row) {
     package_name: row.package_name || null,
     created_at: row.created_at,
   };
+}
+
+/** متطلبات المناسبة كما تُحفظ: مصفوفة نصية قصيرة (بحد أقصى 12 عنصراً). */
+function parseRequirements(value) {
+  if (Array.isArray(value)) return value.map((x) => String(x).trim()).filter(Boolean).slice(0, 12);
+  if (typeof value !== 'string' || !value) return [];
+  try {
+    const arr = JSON.parse(value);
+    return Array.isArray(arr) ? arr.map((x) => String(x).trim()).filter(Boolean).slice(0, 12) : [];
+  } catch (_) { return []; }
 }
 
 /** نص الحالة الظاهر للعميل (لهجة يمنية، بلا تواريخ هجرية). */
@@ -794,7 +806,7 @@ const BUSY_SLOT = avail.MSG.SLOT;
 
 /** إنشاء حجز واحد داخل معاملة قائمة. يرجع {row} أو {conflict}. */
 async function placeBooking(client, opts) {
-  const { userId, hall, date, guests, note, pack, eventType, occasion, packageId, groupId, pkg } = opts;
+  const { userId, hall, date, guests, note, pack, eventType, occasion, requirements, packageId, groupId, pkg } = opts;
   const slot = avail.normalizeSlot(opts.slot);
   const clash = await avail.checkAvailability(client, {
     datesTable: 'hall_dates', idColumn: 'hall_id', id: hall.id,
@@ -810,15 +822,16 @@ async function placeBooking(client, opts) {
   let inserted;
   try {
     inserted = await client.query(
-      `INSERT INTO bookings (hall_id, customer_id, date, slot, guests, note, status, pack, event_type, occasion, price,
+      `INSERT INTO bookings (hall_id, customer_id, date, slot, guests, note, status, pack, event_type, occasion, requirements_json, price,
                              payment_status, notice, deposit_state, deposit_amount, package_id, request_group_id)
-       VALUES ($1,$2,$3,$16,$4,$5,'requested',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+       VALUES ($1,$2,$3,$17,$4,$5,'requested',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
        RETURNING id`,
       [
         hall.id, userId, date, guests, String(note || '').trim() || null,
         String(pack || 'الأساسية').trim().slice(0, 40),
         String(eventType || normalizeOccasion(occasion)).trim().slice(0, 40),
         normalizeOccasion(occasion),
+        JSON.stringify(parseRequirements(requirements)),
         price,
         deposit > 0 ? DEPOSIT.due.payment : 'بدون عربون',
         noticeFor('requested', hall.name, deposit),
@@ -864,6 +877,7 @@ function parseBookingBody(body) {
     pack: body.pack,
     eventType: body.event_type || body.type,
     occasion: normalizeOccasion(body.occasion !== undefined ? body.occasion : body.event_type, 'عرس'),
+    requirements: parseRequirements(body.requirements !== undefined ? body.requirements : body.requirements_list),
     price: body.price,
     packageId: toInt(body.package_id !== undefined ? body.package_id : body.packageId, 0) || null,
     groupId: String(body.request_group_id || body.group_id || '').trim().slice(0, 40) || null,
@@ -887,7 +901,7 @@ app.post('/api/bookings', auth.requireAuth, asyncRoute(async (req, res) => {
 
   const outcome = await db.tx((client) => placeBooking(client, {
     userId: req.user.id, hall, date: p.date, guests: p.guests, note: p.note, pack: p.pack,
-    eventType: p.eventType, occasion: p.occasion, price: p.price, packageId: p.packageId, groupId: p.groupId, pkg: resolved.pkg,
+    eventType: p.eventType, occasion: p.occasion, requirements: p.requirements, price: p.price, packageId: p.packageId, groupId: p.groupId, pkg: resolved.pkg,
     slot: p.slot,
   }));
 
@@ -933,7 +947,7 @@ app.post('/api/bookings/multi', auth.requireAuth, asyncRoute(async (req, res) =>
 
     const outcome = await db.tx((client) => placeBooking(client, {
       userId: req.user.id, hall, date, guests, note: p.note, pack: p.pack,
-      eventType: p.eventType, occasion: p.occasion, price: p.price, packageId: p.packageId, groupId, pkg, slot: p.slot,
+      eventType: p.eventType, occasion: p.occasion, requirements: p.requirements, price: p.price, packageId: p.packageId, groupId, pkg, slot: p.slot,
     }));
 
     if (outcome.conflict) {
