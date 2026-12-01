@@ -7,6 +7,7 @@
  */
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+const crypto = require('node:crypto');
 
 const TOKEN_TTL = '7d';
 const BCRYPT_ROUNDS = Number(process.env.BCRYPT_ROUNDS || 10);
@@ -31,6 +32,34 @@ const isValidPin = (pin) => /^\d{4,6}$/.test(String(pin || ''));
 
 const hashPin = (pin) => bcrypt.hash(String(pin), BCRYPT_ROUNDS);
 const verifyPin = (pin, hash) => (hash ? bcrypt.compare(String(pin), hash) : Promise.resolve(false));
+
+/**
+ * مقارنة الرمز السري بزمن ثابت حتى لو الحساب غير موجود:
+ * نضرب دائماً bcrypt مقابل هاش وهمي عندما لا يوجد هاش حقيقي، حتى لا يفرّق
+ * المهاجم بين «رقم غير مسجل» و«رقم مسجل بكلمة خطأ» من زمن الاستجابة.
+ */
+let dummyHashPromise = null;
+function dummyHash() {
+  if (!dummyHashPromise) dummyHashPromise = bcrypt.hash(`eyh-dummy-${Math.random()}`, BCRYPT_ROUNDS);
+  return dummyHashPromise;
+}
+
+/** true فقط إذا كان الرمز صحيحاً لهذا الهاش. بلا هاش: يشغّل bcrypt على هاش وهمي ويرجع false. */
+async function verifyPinConstantTime(pin, hash) {
+  const target = hash || (await dummyHash());
+  const ok = await bcrypt.compare(String(pin), target).catch(() => false);
+  return Boolean(hash) && ok;
+}
+
+/** مقارنة نصية بزمن ثابت (مفتاح المهام والرموز داخل الرأس). */
+function safeEqual(a, b) {
+  const left = String(a || '');
+  const right = String(b || '');
+  if (!left || !right) return false;
+  const ha = crypto.createHash('sha256').update(left, 'utf8').digest();
+  const hb = crypto.createHash('sha256').update(right, 'utf8').digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
 
 function signToken(user) {
   return jwt.sign({ sub: user.id, phone: user.phone, role: user.role, name: user.name }, secret(), {
@@ -86,6 +115,8 @@ module.exports = {
   isValidPin,
   hashPin,
   verifyPin,
+  verifyPinConstantTime,
+  safeEqual,
   signToken,
   verifyToken,
   publicUser,

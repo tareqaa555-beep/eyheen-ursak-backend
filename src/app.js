@@ -17,6 +17,26 @@ const app = express();
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
 
+/**
+ * ترويسات أمان لكل استجابة (بما فيها الأخطاء).
+ * الواجهة تُقدَّم من مستودع آخر، لكن هذه الترويسات تحمي مسارات الـAPI
+ * وصفحات الأخطاء إن ظهرت، وتمنع تضمين أي رد في إطار (clickjacking).
+ */
+app.use((_req, res, next) => {
+  res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'none'; img-src 'self' data: https://eyheen-ursak-backend.onrender.com; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+  );
+  next();
+});
+
 app.use(cors({ origin: '*', methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'] }));
 app.use(express.json({ limit: '12mb' }));  // رفع الصور base64 من الجوال يحتاج مساحة أكبر من 256KB
 
@@ -191,7 +211,7 @@ const DEPOSIT = {
 
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: Number(process.env.LOGIN_RATE_LIMIT || 8),
+  limit: Number(process.env.LOGIN_RATE_LIMIT || 12),
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   keyGenerator: (req) => `${req.ip}:${auth.normalizePhone((req.body && req.body.phone) || '')}`,
@@ -214,7 +234,76 @@ const globalLimiter = rateLimit({
   message: { error: 'الطلبات كثيرة على الخادم. جرّب بعد شوي' },
 });
 
+/* حدّان مستقلان للدخول: واحد لكل رقم هاتف (يمنع التخمين من عدة أجهزة)،
+   وواحد لكل IP (يمنع تخمين أرقام كثيرة من جهاز واحد). الرسائل عامة. */
+const loginPhoneLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: Number(process.env.LOGIN_PHONE_RATE_LIMIT || 20),
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  keyGenerator: (req) => `phone:${auth.normalizePhone((req.body && req.body.phone) || '') || 'unknown'}`,
+  message: { error: 'محاولات كثيرة على هذا الحساب. انتظر ربع ساعة وجرّب من جديد' },
+});
+
+const loginIpLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: Number(process.env.LOGIN_IP_RATE_LIMIT || 60),
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  keyGenerator: (req) => `ip:${req.ip || 'unknown'}`,
+  message: { error: 'محاولات دخول كثيرة من هذا الجهاز. انتظر ربع ساعة وجرّب من جديد' },
+});
+
+const jobsLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  limit: Number(process.env.JOBS_RATE_LIMIT || 60),
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'طلبات المهام كثيرة. جرّب بعد شوي' },
+});
+
+/* قفل قصير بعد محاولات رمز فاشلة متكررة على نفس الرقم (في الذاكرة، لكل نسخة خادم). */
+const FAILED_PINS = new Map();
+const LOCK_AFTER_FAILS = Number(process.env.LOGIN_LOCK_AFTER || 6);
+const LOCK_MS = Number(process.env.LOGIN_LOCK_MS || 15 * 60 * 1000);
+const LOCK_MAX_KEYS = 10000;
+
+function lockRemaining(phone) {
+  const entry = FAILED_PINS.get(phone);
+  if (!entry || !entry.until) return 0;
+  const left = entry.until - Date.now();
+  if (left <= 0) { FAILED_PINS.delete(phone); return 0; }
+  return left;
+}
+
+function notePinFailure(phone) {
+  const entry = FAILED_PINS.get(phone) || { count: 0, until: 0 };
+  entry.count += 1;
+  if (entry.count >= LOCK_AFTER_FAILS) { entry.until = Date.now() + LOCK_MS; entry.count = 0; }
+  if (FAILED_PINS.size > LOCK_MAX_KEYS) FAILED_PINS.clear();
+  FAILED_PINS.set(phone, entry);
+}
+
+const clearPinFailures = (phone) => FAILED_PINS.delete(phone);
+
 app.use('/api', globalLimiter, auth.authOptional);
+
+/**
+ * سياج أدوار على مستوى المجموعة — دفاع ثانٍ فوق فحص كل مسار بنفسه.
+ * يغطي أي مسار جديد يُضاف لاحقاً تحت نفس البادئة، ولا يتأثر بترتيب الراوترات.
+ */
+function roleFence(prefix, roles) {
+  app.use((req, res, next) => {
+    if (req.path === prefix || req.path.startsWith(`${prefix}/`)) {
+      return auth.requireRole(...roles)(req, res, next);
+    }
+    return next();
+  });
+}
+roleFence('/api/admin', ['admin']);
+roleFence('/api/owner', ['owner', 'admin']);
+roleFence('/api/provider', ['provider', 'admin']);
+
 
 app.get('/api/health', asyncRoute(async (_req, res) => {
   const ok = await db.ping();
@@ -248,18 +337,42 @@ app.post('/api/auth/register', registerLimiter, asyncRoute(async (req, res) => {
   res.status(201).json({ token: auth.signToken(user), user: auth.publicUser(user) });
 }));
 
-app.post('/api/auth/login', loginLimiter, asyncRoute(async (req, res) => {
+app.post('/api/auth/login', loginIpLimiter, loginPhoneLimiter, loginLimiter, asyncRoute(async (req, res) => {
   const body = req.body || {};
   const phone = auth.normalizePhone(body.phone);
   const pin = String(body.pin || '').trim();
 
-  if (!auth.isValidPhone(phone) || !pin) return fail(res, 400, 'اكتب رقم الهاتف والرمز السري');
+  // رسالة واحدة لكل حالات الإدخال: لا نكشف إن كان الرقم مسجلاً أو لا.
+  if (!auth.isValidPhone(phone) || !/^\d{4,6}$/.test(pin)) return fail(res, 400, 'اكتب رقم الهاتف والرمز السري');
+  if (lockRemaining(phone) > 0) {
+    return fail(res, 429, 'محاولات كثيرة على هذا الحساب. انتظر ربع ساعة وجرّب من جديد');
+  }
 
   const user = await db.get('SELECT * FROM users WHERE phone = $1', [phone]);
-  const ok = user ? await auth.verifyPin(pin, user.pin_hash) : false;
-  if (!ok) return fail(res, 401, 'الرقم أو الرمز السري غير صحيح');
+  // bcrypt يُشغَّل دائماً (بهاش وهمي لو الرقم غير مسجل) حتى لا يفرّق التوقيت بين الحالتين.
+  const ok = await auth.verifyPinConstantTime(pin, user ? user.pin_hash : null);
+  if (!ok || !user) {
+    notePinFailure(phone);
+    return fail(res, 401, 'الرقم أو الرمز السري غير صحيح');
+  }
 
+  clearPinFailures(phone);
   res.json({ token: auth.signToken(user), user: auth.publicUser(user) });
+}));
+
+/**
+ * PATCH /api/me — العميل يعدّل اسمه فقط. الهوية من الجلسة،
+ * ولا يوجد أي معرّف أو دور مقبول من الجسم (الدور تعديله بيد الإدارة).
+ */
+app.patch('/api/me', auth.requireAuth, asyncRoute(async (req, res) => {
+  const name = String((req.body || {}).name || '').trim();
+  if (name.length < 2) return fail(res, 400, 'اكتب اسمك كامل');
+  const row = await db.get(
+    'UPDATE users SET name = $2 WHERE id = $1 RETURNING id, phone, name, role, created_at',
+    [req.user.id, name.slice(0, 120)]
+  );
+  if (!row) return fail(res, 404, 'الحساب غير موجود');
+  res.json({ user: auth.publicUser(row) });
 }));
 
 app.get('/api/auth/me', auth.requireAuth, (req, res) => {
@@ -418,7 +531,7 @@ app.get('/api/halls/:id/metrics', auth.requireAuth, asyncRoute(async (req, res) 
   res.json({ metrics });
 }));
 
-app.get('/api/owner/metrics', auth.requireAuth, asyncRoute(async (req, res) => {
+app.get('/api/owner/metrics', auth.requireAuth, auth.requireRole('owner', 'admin'), asyncRoute(async (req, res) => {
   const halls = await db.all(
     req.user.role === 'admin'
       ? 'SELECT id FROM halls ORDER BY id'
@@ -1245,13 +1358,21 @@ function shiftDate(iso, days) {
  * يولّد تذكيرات قبل 7 أيام ويوم للحجوزات المؤكدة، وصف واحد لكل (نوع، حجز، دور)
  * فتكرار التشغيل في نفس اليوم ما يرسل مرتين.
  */
+/**
+ * POST /api/jobs/reminders
+ * محمي بترويسة X-Job-Token = JOB_TOKEN (بمقارنة زمن ثابت). لا يُقبل المفتاح من الرابط
+ * حتى لا يتسرّب في السجلات. لو JOB_TOKEN غير مضبوط على الخادم، تُقبل جلسة الأدمن فقط.
+ */
+app.use('/api/jobs', jobsLimiter, (req, res, next) => {
+  const expected = String(process.env.JOB_TOKEN || '');
+  const given = String(req.get('x-job-token') || '');
+  if (expected && auth.safeEqual(given, expected)) return next();
+  if (!expected && req.user && req.user.role === 'admin') return next();
+  return fail(res, 401, 'هذا المسار محمي بمفتاح المهام');
+});
+
 app.post('/api/jobs/reminders', asyncRoute(async (req, res) => {
-  const expected = process.env.JOB_TOKEN || '';
-  const given = String(req.get('x-job-token') || (req.query && req.query.token) || '');
-  const isAdmin = req.user && req.user.role === 'admin';
-  if (!isAdmin && !(expected && given && given === expected)) {
-    return fail(res, 401, 'هذا المسار محمي بمفتاح المهام أو جلسة أدمن');
-  }
+  // المصادقة صارت في سياج /api/jobs أعلاه (ترويسة X-Job-Token فقط).
 
   const today = isoDate((req.query && req.query.today) || req.body && req.body.today) || new Date().toISOString().slice(0, 10);
   const windows = [
@@ -1393,8 +1514,10 @@ app.post('/api/halls/:id/ratings', auth.requireAuth, asyncRoute(async (req, res)
   if (!hallId) return fail(res, 400, 'رقم الصالة غير صحيح');
   if (stars === null || stars < 1 || stars > 5) return fail(res, 400, 'التقييم من نجمة إلى خمس نجوم');
 
-  const hall = await db.get('SELECT id FROM halls WHERE id = $1', [hallId]);
+  const hall = await db.get('SELECT id, owner_id FROM halls WHERE id = $1', [hallId]);
   if (!hall) return fail(res, 404, 'الصالة غير موجودة');
+  // صاحب الصالة لا يقيّم صالته (تقييم الذات يفسد الترتيب).
+  if (hall.owner_id === req.user.id) return fail(res, 403, 'ما تقدر تقيّم صالتك بنفسك');
 
   const saved = await db.get(
     `INSERT INTO ratings (hall_id, user_id, stars, comment) VALUES ($1,$2,$3,$4)
@@ -1549,6 +1672,9 @@ app.get('/api/admin/users', requireAdmin, asyncRoute(async (req, res) => {
 app.use(require('./routes1c').router);
 
 app.use('/api', (_req, res) => fail(res, 404, 'المسار غير موجود'));
+
+/* أي مسار آخر (روابط لوحات قديمة، مجسات، ملفات) يرجع 404 عامة لا تكشف شيئاً. */
+app.use((_req, res) => fail(res, 404, 'المسار غير موجود'));
 
 // eslint-disable-next-line no-unused-vars
 app.use((err, _req, res, _next) => {

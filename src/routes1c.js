@@ -14,6 +14,7 @@
 const express = require('express');
 const multer = require('multer');
 const crypto = require('node:crypto');
+const rateLimit = require('express-rate-limit');
 
 const db = require('./db');
 const auth = require('./auth');
@@ -23,6 +24,24 @@ let sharp = null;
 try { sharp = require('sharp'); } catch (_) { sharp = null; }
 
 const router = express.Router();
+
+/* حدّ على استعلامات الانضمام العامة: تمنع تخمين الأرقام لمعرفة من قدّم طلباً. */
+const applicationLimiters = {
+  create: rateLimit({
+    windowMs: 60 * 60 * 1000,
+    limit: Number(process.env.APPLY_RATE_LIMIT || 10),
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { error: 'طلبات انضمام كثيرة من هذا الجهاز. جرّب بعد ساعة' },
+  }),
+  status: rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: Number(process.env.APPLY_STATUS_RATE_LIMIT || 20),
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { error: 'استعلامات كثيرة. جرّب بعد ربع ساعة' },
+  }),
+};
 
 const PUBLIC_BASE = String(process.env.PUBLIC_BASE_URL || 'https://eyheen-ursak-backend.onrender.com').replace(/\/+$/, '');
 
@@ -237,6 +256,16 @@ router.get('/api/photos/:id', asyncRoute(async (req, res) => {
   return res.end(buf);
 }));
 
+/* فحص الملكية قبل قراءة جسم الطلب: لا نعالج أي صورة قبل التأكد أن الطالب يملك المورد. */
+const requireTargetOwner = (kind) => asyncRoute(async (req, res, next) => {
+  const id = toInt(req.params.id);
+  if (!id) return fail(res, 400, 'الرقم غير صحيح');
+  const target = await resolveTarget(kind, id, req.user);
+  if (target.error) return fail(res, target.error[0], target.error[1]);
+  req.photoTarget = target.row;
+  return next();
+});
+
 /* رفع صور الصالات والمزوّدين: multipart (حقل photo) أو JSON فيه data_url/base64. */
 async function photoRoutes(kind, base) {
   router.get(`${base}/:id/photos`, asyncRoute(async (req, res) => {
@@ -249,6 +278,7 @@ async function photoRoutes(kind, base) {
   router.post(
     `${base}/:id/photos`,
     auth.requireAuth,
+    requireTargetOwner(kind),
     bigJson,
     (req, res, next) => upload(req, res, (err) => {
       if (!err) return next();
@@ -776,7 +806,8 @@ router.get('/api/provider/metrics', providerOnly, asyncRoute(async (req, res) =>
 
 /* ─────────────────────────── طلبات العملاء على الخدمات ─────────────────────────── */
 
-router.post('/api/providers/:id/requests', auth.requireAuth, asyncRoute(async (req, res) => {
+/* طلب خدمة جديد: من حساب عميل (أو المدير) فقط — حساب مقدم الخدمة ما يطلب من نفسه. */
+router.post('/api/providers/:id/requests', auth.requireAuth, auth.requireRole('customer', 'owner', 'admin'), asyncRoute(async (req, res) => {
   const sid = toInt(req.params.id);
   const body = req.body || {};
   const svc = await db.get('SELECT id, owner_id, title, deposit_amount, status, price FROM services WHERE id = $1', [sid]);
@@ -871,7 +902,7 @@ function genRef(kind) {
 const HALL_TYPES = ['أعراس', 'مناسبات', 'قاعات صغيرة', 'مزارع/حدائق'];
 const PROVIDER_CATEGORIES = ['تصوير', 'ضيافة', 'كوشة', 'فرقة', 'تنسيق زهور', 'تجميل', 'تأجير سيارات', 'أخرى'];
 
-router.post('/api/applications', asyncRoute(async (req, res) => {
+router.post('/api/applications', applicationLimiters.create, asyncRoute(async (req, res) => {
   const body = req.body || {};
   const kind = String(body.kind || '').trim();
   if (!['hall', 'provider'].includes(kind)) return fail(res, 400, 'نوع الطلب لازم يكون hall أو provider');
@@ -932,7 +963,7 @@ router.post('/api/applications', asyncRoute(async (req, res) => {
   });
 }));
 
-router.get('/api/applications/status', asyncRoute(async (req, res) => {
+router.get('/api/applications/status', applicationLimiters.status, asyncRoute(async (req, res) => {
   const phone = auth.normalizePhone(req.query.phone);
   if (!auth.isValidPhone(phone)) return fail(res, 400, 'أدخل رقم الهاتف الذي قدّمت به الطلب');
   const params = [phone];

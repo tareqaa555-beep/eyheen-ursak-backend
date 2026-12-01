@@ -12,7 +12,7 @@
     "start": "node scripts/migrate.js && node server.js",
     "migrate": "node scripts/migrate.js",
     "seed": "node scripts/seed.js",
-    "test": "node --test test/slots.test.js test/deposits.test.js test/batch3.test.js test/batch4.test.js test/phase1c.test.js"
+    "test": "node --test test/slots.test.js test/deposits.test.js test/batch3.test.js test/batch4.test.js test/phase1c.test.js test/authz.test.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
