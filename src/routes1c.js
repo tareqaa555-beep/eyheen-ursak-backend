@@ -1162,7 +1162,8 @@ router.get('/api/admin/halls', requireAdmin, asyncRoute(async (req, res) => {
   }
   const rows = await db.all(
     `SELECT h.id, h.name, h.city, h.area, h.capacity, h.price_from, h.deposit_amount, h.status, h.visible,
-            h.rating, h.views, h.phone, h.owner_id, u.name AS owner_name, u.phone AS owner_phone,
+            h.rating, h.views, h.phone, h.phone_is_reserved, h.owner_id,
+            u.name AS owner_name, u.phone AS owner_phone,
             (SELECT COUNT(*) FROM bookings b WHERE b.hall_id = h.id)::int AS bookings,
             (SELECT COUNT(*) FROM photos p WHERE p.kind = 'hall' AND p.ref_id = h.id)::int AS photo_count,
             (SELECT COUNT(*) FROM packages pk WHERE pk.hall_id = h.id AND pk.active)::int AS packages

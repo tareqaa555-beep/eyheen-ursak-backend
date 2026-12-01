@@ -1808,42 +1808,6 @@ function adminProviderJson(row, prices) {
   };
 }
 
-/* GET /api/admin/halls — كل الصالات (حتى المخفية) للوحة الإدارة. */
-app.get('/api/admin/halls', requireAdmin, asyncRoute(async (_req, res) => {
-  const rows = await db.all(
-    `SELECT h.*, u.phone AS owner_phone, u.name AS owner_name
-       FROM halls h LEFT JOIN users u ON u.id = h.owner_id
-      ORDER BY h.id DESC LIMIT 300`
-  );
-  const halls = [];
-  for (const row of rows) {
-    const j = hallJson(row);
-    halls.push({
-      id: j.id, name: j.name, area: j.area, city: j.city, capacity: j.capacity,
-      price_from: j.price_from, deposit_amount: j.deposit_amount, occasion: j.occasion,
-      phone: row.phone || '', phone_is_reserved: Boolean(row.phone_is_reserved),
-      description: j.description || '', status: j.status, visible: j.visible !== false,
-      owner_id: row.owner_id, owner_phone: row.owner_phone || '',
-      photos: (j.gallery || []).length,
-    });
-  }
-  res.json({ halls, count: halls.length });
-}));
-
-/* GET /api/admin/providers — كل المزوّدين (حتى المخفيين) مع أسعارهم. */
-app.get('/api/admin/providers', requireAdmin, asyncRoute(async (_req, res) => {
-  const rows = await db.all(`SELECT * FROM services ORDER BY id DESC LIMIT 300`);
-  const providers = [];
-  for (const row of rows) {
-    const prices = await db.all(
-      'SELECT id, title, price, unit, position FROM provider_prices WHERE service_id = $1 ORDER BY position ASC, id ASC',
-      [row.id]
-    );
-    providers.push(adminProviderJson(row, prices));
-  }
-  res.json({ providers, count: providers.length });
-}));
-
 /* POST /api/admin/halls — صالة جديدة، مع حساب مالك اختياري. */
 app.post('/api/admin/halls', requireAdmin, asyncRoute(async (req, res) => {
   const body = req.body || {};
