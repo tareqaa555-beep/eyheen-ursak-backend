@@ -284,7 +284,8 @@ async function photoRoutes(kind, base) {
         ]);
       }
     });
-    res.json({ ok: true, photos: await listPhotos(kind, id) });
+    const photos = await listPhotos(kind, id);
+    res.json({ ok: true, photos, count: photos.length, max: MAX_PHOTOS });
   }));
 
   router.patch(`${base}/:id/photos/:pid/cover`, auth.requireAuth, asyncRoute(async (req, res) => {
@@ -295,7 +296,8 @@ async function photoRoutes(kind, base) {
     const photo = await db.get('SELECT id FROM photos WHERE id = $1 AND kind = $2 AND ref_id = $3', [pid, kind, id]);
     if (!photo) return fail(res, 404, 'الصورة غير موجودة');
     await setCover(kind, id, pid);
-    res.json({ ok: true, cover_id: pid, photos: await listPhotos(kind, id) });
+    const photos = await listPhotos(kind, id);
+    res.json({ ok: true, cover_id: pid, photos, count: photos.length, max: MAX_PHOTOS });
   }));
 
   router.delete(`${base}/:id/photos/:pid`, auth.requireAuth, asyncRoute(async (req, res) => {
@@ -316,7 +318,8 @@ async function photoRoutes(kind, base) {
       if (next) await setCover(kind, id, next.id);
       else if (kind === 'hall') await db.query('UPDATE halls SET cover_url = NULL WHERE id = $1', [id]);
     }
-    res.json({ ok: true, photos: await listPhotos(kind, id) });
+    const photos = await listPhotos(kind, id);
+    res.json({ ok: true, photos, count: photos.length, max: MAX_PHOTOS });
   }));
 }
 

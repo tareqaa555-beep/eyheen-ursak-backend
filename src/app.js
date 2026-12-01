@@ -354,6 +354,10 @@ app.get('/api/halls/:id', asyncRoute(async (req, res) => {
 
 const PUBLIC_BASE = String(process.env.PUBLIC_BASE_URL || 'https://eyheen-ursak-backend.onrender.com').replace(/\/+$/, '');
 
+function ownerGuard(hall, user) {
+  return Boolean(hall) && Boolean(user) && (hall.owner_id === user.id || user.role === 'admin');
+}
+
 async function hallPhotoRows(hallId) {
   const rows = await db.all(
     `SELECT id, position, is_cover FROM photos WHERE kind = 'hall' AND ref_id = $1 ORDER BY position ASC, id ASC`,
