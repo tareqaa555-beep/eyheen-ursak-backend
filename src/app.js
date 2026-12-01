@@ -1729,19 +1729,6 @@ app.get('/api/admin/users', requireAdmin, asyncRoute(async (req, res) => {
 /* ───────────────────────── الدفعة 1c: لوحات وطلبات وصور ───────────────────────── */
 app.use(require('./routes1c').router);
 
-app.use('/api', (_req, res) => fail(res, 404, 'المسار غير موجود'));
-
-/* أي مسار آخر (روابط لوحات قديمة، مجسات، ملفات) يرجع 404 عامة لا تكشف شيئاً. */
-app.use((_req, res) => fail(res, 404, 'المسار غير موجود'));
-
-// eslint-disable-next-line no-unused-vars
-app.use((err, _req, res, _next) => {
-  const status = err && err.status ? err.status : 500;
-  if (status >= 500) console.error('[خطأ]', err && (err.stack || err.message));
-  res.status(status).json({ error: status >= 500 ? 'صار خطأ في الخادم، جرّب بعد شوي' : err.message });
-});
-
-
 /* ─────────────────── إضافة الصالات والمزوّدين من لوحة الإدارة ─────────────────── */
 
 /* رقم جوال يمني: 9 أرقام تبدأ بـ7 (نقبل 00967/967/+967 ونطبّعها). */
@@ -1971,5 +1958,19 @@ app.patch('/api/admin/providers/:id', requireAdmin, asyncRoute(async (req, res) 
   );
   res.json({ provider: adminProviderJson(row, savedPrices) });
 }));
+
+
+app.use('/api', (_req, res) => fail(res, 404, 'المسار غير موجود'));
+
+/* أي مسار آخر (روابط لوحات قديمة، مجسات، ملفات) يرجع 404 عامة لا تكشف شيئاً. */
+app.use((_req, res) => fail(res, 404, 'المسار غير موجود'));
+
+// eslint-disable-next-line no-unused-vars
+app.use((err, _req, res, _next) => {
+  const status = err && err.status ? err.status : 500;
+  if (status >= 500) console.error('[خطأ]', err && (err.stack || err.message));
+  res.status(status).json({ error: status >= 500 ? 'صار خطأ في الخادم، جرّب بعد شوي' : err.message });
+});
+
 
 module.exports = { app };
