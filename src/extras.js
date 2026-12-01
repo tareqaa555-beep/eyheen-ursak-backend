@@ -456,7 +456,7 @@ const VISIT_SELECT = `
          v.converted_booking_id, v.reminder_at, v.reminder_sent, v.created_at,
          h.name AS hall_name, h.area AS hall_area,
          u.name AS customer_name,
-         CASE WHEN h.phone_is_reserved THEN '' ELSE h.phone END AS customer_phone
+         u.phone AS customer_phone
     FROM visits v
     JOIN halls h ON h.id = v.hall_id
     JOIN users u ON u.id = v.customer_id`;
