@@ -141,18 +141,19 @@ test('لوحة المالك: صور ومقاييس وتقويم', async (t) => {
     let r = await call(`/api/halls/${hallId}/dates`, { method: 'POST', token: ownerToken, body: { date: d1, state: 'booked' } });
     assert.equal(r.status, 200);
     let dates = await call(`/api/halls/${hallId}/dates?from=${d1}&to=${d3}`);
-    assert.equal(dates.data.dates.find((x) => x.date === d1).state, 'booked');
+    assert.equal(dates.data.dates.find((x) => x.date === d1 && x.slot === 'morning').state, 'booked');
+    assert.equal(dates.data.dates.find((x) => x.date === d1 && x.slot === 'evening').state, 'booked');
 
     r = await call(`/api/halls/${hallId}/dates`, { method: 'POST', token: ownerToken, body: { date: d1, state: 'hold' } });
     assert.equal(r.status, 200);
     dates = await call(`/api/halls/${hallId}/dates?from=${d1}&to=${d3}`);
-    assert.equal(dates.data.dates.find((x) => x.date === d1).state, 'hold');
+    assert.equal(dates.data.dates.find((x) => x.date === d1 && x.slot === 'morning').state, 'hold');
 
     r = await call(`/api/halls/${hallId}/dates`, { method: 'POST', token: ownerToken, body: { dates: [d1, d2, d3], state: 'available' } });
     assert.equal(r.status, 200);
     assert.equal(r.data.count, 3);
     dates = await call(`/api/halls/${hallId}/dates?from=${d1}&to=${d3}`);
-    assert.equal(dates.data.dates.length, 0, 'الأيام رجعت حرّة');
+    assert.equal(dates.data.dates.filter((x) => ['booked', 'hold'].includes(x.state)).length, 0, 'الأيام رجعت حرّة');
     assert.equal(dates.data.free_count, 3);
   });
 
