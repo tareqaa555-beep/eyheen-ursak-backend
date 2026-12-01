@@ -1067,12 +1067,30 @@ router.post('/api/admin/accounts', requireAdmin, asyncRoute(async (req, res) => 
       area: body.area,
       category: body.category,
     });
+
+    // ربط اختياري: صاحب صالة بصالة قائمة، أو مزوّد بخدمة قائمة.
+    var linkedHall = null;
+    var linkedService = null;
+    if (body.role === 'owner' && body.hall_id) {
+      const hall = await db.get('SELECT id, owner_id FROM halls WHERE id = $1', [toInt(body.hall_id)]);
+      if (!hall) return fail(res, 404, 'الصالة غير موجودة');
+      await db.query('UPDATE halls SET owner_id = $2 WHERE id = $1', [hall.id, out.user.id]);
+      linkedHall = hall.id;
+    }
+    if (body.role === 'provider' && body.service_id) {
+      const svc = await db.get('SELECT id FROM services WHERE id = $1', [toInt(body.service_id)]);
+      if (!svc) return fail(res, 404, 'الخدمة غير موجودة');
+      await db.query('UPDATE services SET owner_id = $2 WHERE id = $1', [svc.id, out.user.id]);
+      linkedService = svc.id;
+    }
+
     res.status(201).json({
       account: auth.publicUser(out.user),
       // كلمة المرور تُعرض مرة واحدة فقط هنا، ولا تُخزَّن خاماً في القاعدة.
       password: out.password,
       username: out.user.phone,
-      service_id: out.service_id,
+      service_id: linkedService || out.service_id,
+      hall_id: linkedHall,
       wa_link: waLink(out.user.phone, `أهلاً ${out.user.name}، حسابك في ايحين عرسك؟ جاهز.\nاسم المستخدم: ${out.user.phone}\nكلمة المرور: ${out.password}\nلا تشاركها مع أحد.`),
       message: 'أنشأنا الحساب — انسخ البيانات الآن، ما تنعرض مرة ثانية.',
     });
