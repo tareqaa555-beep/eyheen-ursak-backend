@@ -2081,7 +2081,7 @@ async function saveWeeklySummary(summary, mode) {
 }
 
 /* GET /api/owner/weekly?hall_id= — كرت «ملخص الأسبوع» في لوحة صاحب الصالة. */
-app.get('/api/owner/weekly', requireAuth, asyncRoute(async (req, res) => {
+app.get('/api/owner/weekly', auth.requireAuth, asyncRoute(async (req, res) => {
   const hallId = toInt(req.query.hall_id);
   if (!hallId) return fail(res, 400, 'رقم الصالة مطلوب');
   const hall = await db.get('SELECT id, owner_id FROM halls WHERE id = $1', [hallId]);
