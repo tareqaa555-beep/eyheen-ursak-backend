@@ -2118,6 +2118,9 @@ app.post('/api/jobs/weekly-summary', asyncRoute(async (req, res) => {
   res.json({ week_start: weekStart, halls: results.length, mode: weeklyDeliveryMode(), results });
 }));
 
+/* ميزات «مناسباتك» الإضافية (عروض السعر، المعاينة، الدفتر، الدعوة...) — تُركَّب قبل مسار 404. */
+app.use('/api', require('./extras').router);
+
 app.use('/api', (_req, res) => fail(res, 404, 'المسار غير موجود'));
 
 /* أي مسار آخر (روابط لوحات قديمة، مجسات، ملفات) يرجع 404 عامة لا تكشف شيئاً. */
