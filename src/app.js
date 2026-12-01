@@ -504,7 +504,10 @@ app.get('/api/halls/:id', asyncRoute(async (req, res) => {
     row.views = Number(row.views || 0) + 1;
   }
 
-  res.json({ hall: hallJson(row, await hallPhotoRows(id)), ratings, reviews_count: ratings.length });
+  const hallOut = hallJson(row, await hallPhotoRows(id));
+  /* صاحب الصالة والأدمن يشوفون رقم الدخول المحجوز (للتعديل)، والعميل ما يشوفه. */
+  if ((isOwner || isAdmin) && row.phone_is_reserved) hallOut.phone = row.phone;
+  res.json({ hall: hallOut, ratings, reviews_count: ratings.length });
 }));
 
 /* ───────────────────────── صور الصالات ─────────────────────────
