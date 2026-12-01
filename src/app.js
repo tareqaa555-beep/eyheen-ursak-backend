@@ -917,9 +917,9 @@ app.patch('/api/bookings/:id', auth.requireAuth, asyncRoute(async (req, res) => 
 
     if (wanted === 'confirmed') {
       await client.query(
-        `INSERT INTO hall_dates (hall_id, date, state) VALUES ($1,$2,'booked')
-         ON CONFLICT (hall_id, date) DO UPDATE SET state = 'booked'`,
-        [booking.hall_id, booking.date]
+        `INSERT INTO hall_dates (hall_id, date, slot, state) VALUES ($1,$2,$3,'booked')
+         ON CONFLICT (hall_id, date, slot) DO UPDATE SET state = 'booked'`,
+        [booking.hall_id, booking.date, booking.slot || 'full']
       );
 
       // طلب متعدد الصالات: أول تأكيد يفوز ويلغي طلبات المجموعة الباقية.

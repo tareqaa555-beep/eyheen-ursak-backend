@@ -87,6 +87,9 @@ test('فترتان في اليوم والعربون حسب الصالة', async 
   });
 
   await t.test('التأكيد يقفل الفترة ويبقي الثانية على حالها', async () => {
+    // النظام يمنع التأكيد قبل تسجيل استلام العربون.
+    const depr = await call(`/api/bookings/${morningId}/deposit`, { method: 'POST', token: owner, body: { action: 'paid' } });
+    assert.equal(depr.status, 200, JSON.stringify(depr.data));
     const ok = await call(`/api/bookings/${morningId}`, { method: 'PATCH', token: owner, body: { status: 'confirmed' } });
     assert.equal(ok.status, 200, JSON.stringify(ok.data));
     const dates = await call(`/api/halls/${hallId}/dates?from=${d}&to=${d}`);
