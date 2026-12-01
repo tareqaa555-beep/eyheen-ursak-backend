@@ -71,6 +71,7 @@ function hallJson(row) {
     type: row.type,
     rating: Number(row.rating),
     phone: row.phone,
+    deposit_amount: Number(row.deposit_amount || 0),
     video_url: row.video_url,
     visible: row.visible,
     reviews_count: row.reviews_count === undefined ? undefined : Number(row.reviews_count),
@@ -85,6 +86,8 @@ const BOOKING_SELECT = `
          h.area  AS hall_area,
          h.city  AS hall_city,
          h.cover_url AS hall_cover,
+         h.phone AS hall_phone,
+         h.deposit_amount AS hall_deposit,
          b.customer_id,
          u.name  AS customer_name,
          u.phone AS customer_phone,
@@ -97,6 +100,10 @@ const BOOKING_SELECT = `
          b.price,
          b.payment_status,
          b.notice,
+         b.deposit_state,
+         b.deposit_amount,
+         b.deposit_ref,
+         b.deposit_at,
          b.created_at
     FROM bookings b
     JOIN halls h ON h.id = b.hall_id
@@ -111,6 +118,8 @@ function bookingJson(row) {
     hall_area: row.hall_area,
     hall_city: row.hall_city,
     hall_cover: row.hall_cover,
+    hall_phone: row.hall_phone || null,
+    hall_deposit: row.hall_deposit === undefined ? undefined : Number(row.hall_deposit || 0),
     customer_id: row.customer_id,
     customer_name: row.customer_name,
     customer_phone: row.customer_phone,
@@ -123,17 +132,36 @@ function bookingJson(row) {
     price: row.price,
     payment_status: row.payment_status,
     notice: row.notice,
+    deposit_state: row.deposit_state || 'none',
+    deposit_amount: Number(row.deposit_amount || 0),
+    deposit_ref: row.deposit_ref || null,
+    deposit_at: row.deposit_at || null,
     created_at: row.created_at,
   };
 }
 
 /** نص الحالة الظاهر للعميل (لهجة يمنية، بلا تواريخ هجرية). */
-function noticeFor(status, hallName) {
-  if (status === 'confirmed') return `تم تأكيد حجزك في ${hallName}. باقي تدفع 50% عربون لتثبيت الموعد.`;
+function noticeFor(status, hallName, depositAmount = 0) {
+  const hasDeposit = Number(depositAmount) > 0;
+  if (status === 'confirmed') {
+    return hasDeposit
+      ? `تم تأكيد حجزك في ${hallName}. العربون وصل والموعد مثبّت باسمك.`
+      : `تم تأكيد حجزك في ${hallName}. الصالة بانتظارك في الموعد.`;
+  }
   if (status === 'rejected') return 'نعتذر، الصالة ما وافقت على هذا الطلب. جرّب تاريخ ثاني أو صالة ثانية.';
   if (status === 'cancelled') return 'تم إلغاء الطلب، والموعد رجع متاح من جديد.';
-  return 'وصل طلبك للصالة، وبنبلغك هنا أول ما يتم التأكيد.';
+  return hasDeposit
+    ? `وصل طلبك للصالة، وباقي عربون ${Number(depositAmount).toLocaleString('en-US')} ريال لتثبيت الموعد.`
+    : 'وصل طلبك للصالة، وبنبلغك هنا أول ما يتم التأكيد.';
 }
+
+/** نصوص حالات العربون وأثرها على payment_status. */
+const DEPOSIT = {
+  due: { notice: 'طلبك مسجّل، وباقي تدفع العربون عشان يثبت الموعد.', payment: 'بانتظار دفع العربون' },
+  sent: { notice: 'وصلنا إشعارك بتحويل العربون، والصالة بتتأكد منه وترد عليك.', payment: 'بانتظار تأكيد استلام العربون' },
+  paid: { notice: 'تم استلام العربون، حجزك مثبّت وما عليك غير تجهز لليلتك.', payment: 'العربون مستلم' },
+  refunded: { notice: 'تم رجيع العربون، والموعد رجع متاح من جديد.', payment: 'تم رجيع العربون' },
+};
 
 /* ─────────────────────────── الحدود والحيوية ─────────────────────────── */
 
@@ -315,6 +343,11 @@ function hallPayload(body, { partial = false } = {}) {
   if (body.type !== undefined) out.type = String(body.type || 'أعراس').trim().slice(0, 40);
   if (body.phone !== undefined) out.phone = String(body.phone || '').replace(/[^\d+]/g, '') || null;
   if (body.video_url !== undefined) out.video_url = String(body.video_url || '').trim() || null;
+  if (body.deposit_amount !== undefined) {
+    const dep = toInt(body.deposit_amount, 0);
+    if (dep < 0 || dep > 50000000) return { error: 'مبلغ العربون غير منطقي' };
+    out.deposit_amount = dep;
+  }
   if (body.visible !== undefined) out.visible = Boolean(body.visible);
 
   if (!partial) {
@@ -336,14 +369,15 @@ app.post('/api/halls', auth.requireAuth, auth.requireRole('owner', 'admin'), asy
 
   const row = await db.get(
     `INSERT INTO halls (owner_id, name, city, area, capacity, price_from, cover_url, gallery_json,
-                        description, services_json, status, tag, type, phone, video_url, visible)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+                        description, services_json, status, tag, type, phone, video_url, visible, deposit_amount)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
      RETURNING *`,
     [
       ownerId, v.name, v.city, v.area, v.capacity, v.price_from, v.cover_url || null,
       v.gallery_json || '[]', v.description || null, v.services_json || '[]',
       v.status || 'draft', v.tag || null, v.type || 'أعراس', v.phone || null,
       v.video_url || null, v.visible === undefined ? true : v.visible,
+      v.deposit_amount || 0,
     ]
   );
   res.status(201).json({ hall: hallJson(row) });
@@ -374,14 +408,30 @@ app.patch('/api/halls/:id', auth.requireAuth, asyncRoute(async (req, res) => {
 app.get('/api/halls/:id/dates', asyncRoute(async (req, res) => {
   const id = toInt(req.params.id);
   if (!id) return fail(res, 400, 'رقم الصالة غير صحيح');
+
+  const today = new Date();
+  const defaultFrom = today.toISOString().slice(0, 10);
+  const threeMonths = new Date(today.getTime());
+  threeMonths.setUTCMonth(threeMonths.getUTCMonth() + 3);
+  const defaultTo = threeMonths.toISOString().slice(0, 10);
+
+  const q = req.query || {};
+  const from = isoDate(q.from) || defaultFrom;
+  const to = isoDate(q.to) || defaultTo;
+  if (to < from) return fail(res, 400, 'تاريخ النهاية لازم يكون بعد البداية');
+  const spanDays = (new Date(to + 'T00:00:00Z') - new Date(from + 'T00:00:00Z')) / 86400000;
+  if (spanDays > 400) return fail(res, 400, 'المدة طويلة، أقصى شيء سنة وشوي');
+
   const explicit = await db.all(
-    `SELECT to_char(date, 'YYYY-MM-DD') AS date, state FROM hall_dates WHERE hall_id = $1 ORDER BY date`,
-    [id]
+    `SELECT to_char(date, 'YYYY-MM-DD') AS date, state FROM hall_dates
+      WHERE hall_id = $1 AND date BETWEEN $2::date AND $3::date ORDER BY date`,
+    [id, from, to]
   );
   const active = await db.all(
     `SELECT to_char(date, 'YYYY-MM-DD') AS date, status FROM bookings
-      WHERE hall_id = $1 AND status IN ('requested','confirmed')`,
-    [id]
+      WHERE hall_id = $1 AND status IN ('requested','confirmed')
+        AND date BETWEEN $2::date AND $3::date`,
+    [id, from, to]
   );
   const map = new Map();
   for (const row of active) map.set(row.date, row.status === 'confirmed' ? 'booked' : 'hold');
@@ -392,7 +442,16 @@ app.get('/api/halls/:id/dates', asyncRoute(async (req, res) => {
   const dates = [...map.entries()]
     .map(([date, state]) => ({ date, state }))
     .sort((a, b) => a.date.localeCompare(b.date));
-  res.json({ hall_id: id, dates });
+
+  // الأيام الحرّة كما تظهر للعميل (بلا حجوزات ولا حظر صاحب الصالة).
+  const busy = new Set(dates.map((d) => d.date));
+  const free = [];
+  for (let cursor = new Date(from + 'T00:00:00Z'); cursor <= new Date(to + 'T00:00:00Z'); cursor.setUTCDate(cursor.getUTCDate() + 1)) {
+    const day = cursor.toISOString().slice(0, 10);
+    if (!busy.has(day)) free.push(day);
+  }
+
+  res.json({ hall_id: id, from, to, dates, free, free_count: free.length });
 }));
 
 /** امتداد للواجهة: صاحب الصالة يحظر/يفتح مواعيد دفعة واحدة. */
@@ -441,7 +500,7 @@ app.post('/api/bookings', auth.requireAuth, asyncRoute(async (req, res) => {
   if (!hallId) return fail(res, 400, 'حدد الصالة المطلوبة');
   if (!date) return fail(res, 400, 'اختر تاريخ المناسبة بصيغة سنة-شهر-يوم');
 
-  const hall = await db.get('SELECT id, name, status, price_from FROM halls WHERE id = $1', [hallId]);
+  const hall = await db.get('SELECT id, name, status, price_from, phone, deposit_amount FROM halls WHERE id = $1', [hallId]);
   if (!hall) return fail(res, 404, 'الصالة غير موجودة');
   if (hall.status !== 'published') return fail(res, 409, 'هذه الصالة غير منشورة للحجز حالياً');
   if (guests !== null && (guests < 1 || guests > 5000)) return fail(res, 400, 'عدد الحضور غير منطقي');
@@ -460,18 +519,23 @@ app.post('/api/bookings', auth.requireAuth, asyncRoute(async (req, res) => {
     if (active.rows.length) return { conflict: BUSY };
 
     let inserted;
+    const deposit = Number(hall.deposit_amount || 0);
+    const depositState = deposit > 0 ? 'due' : 'none';
     try {
       inserted = await client.query(
-        `INSERT INTO bookings (hall_id, customer_id, date, guests, note, status, pack, event_type, price, payment_status, notice)
-         VALUES ($1,$2,$3,$4,$5,'requested',$6,$7,$8,$9,$10)
+        `INSERT INTO bookings (hall_id, customer_id, date, guests, note, status, pack, event_type, price,
+                               payment_status, notice, deposit_state, deposit_amount)
+         VALUES ($1,$2,$3,$4,$5,'requested',$6,$7,$8,$9,$10,$11,$12)
          RETURNING id`,
         [
           hallId, req.user.id, date, guests, String(body.note || '').trim() || null,
           String(body.pack || 'الأساسية').trim().slice(0, 40),
           String(body.event_type || body.type || 'حفل زفاف').trim().slice(0, 40),
           toInt(body.price, hall.price_from),
-          'بانتظار تأكيد الصالة',
-          noticeFor('requested', hall.name),
+          deposit > 0 ? DEPOSIT.due.payment : 'بدون عربون',
+          noticeFor('requested', hall.name, deposit),
+          depositState,
+          deposit,
         ]
       );
     } catch (err) {
@@ -539,6 +603,9 @@ app.patch('/api/bookings/:id', auth.requireAuth, asyncRoute(async (req, res) => 
       return fail(res, 409, 'هذا الحجز مغلق، ما يمكن تغيير حالته');
     }
     if (booking.status === 'confirmed' && wanted === 'confirmed') return fail(res, 409, 'هذا الحجز مؤكد من قبل');
+    if (wanted === 'confirmed' && Number(booking.deposit_amount || 0) > 0 && booking.deposit_state !== 'paid') {
+      return fail(res, 409, 'ما نقدر نأكد الحجز قبل استلام العربون. سجّل «استلمت العربون» أول ثم أكّد.');
+    }
   }
 
   const updated = await db.tx(async (client) => {
@@ -548,8 +615,10 @@ app.patch('/api/bookings/:id', auth.requireAuth, asyncRoute(async (req, res) => 
       [
         id,
         wanted,
-        noticeFor(wanted, booking.hall_name),
-        wanted === 'confirmed' ? 'بانتظار دفع العربون' : booking.payment_status,
+        noticeFor(wanted, booking.hall_name, booking.deposit_amount),
+        wanted === 'confirmed'
+          ? (booking.deposit_state === 'paid' ? DEPOSIT.paid.payment : DEPOSIT.due.payment)
+          : booking.payment_status,
       ]
     );
 
@@ -571,6 +640,89 @@ app.patch('/api/bookings/:id', auth.requireAuth, asyncRoute(async (req, res) => 
   });
 
   res.json({ booking: bookingJson(updated) });
+}));
+
+/* ─────────────────────────── العربون اليدوي ─────────────────────────── */
+
+/**
+ * POST /api/bookings/:id/deposit
+ * body: { action: 'sent'|'paid'|'refunded', ref?: string }
+ * العميل يرسل «sent» (بعد تحويل يدوي على جيب أو ONE Cash) — المالك أو المدير
+ * يسجّل «paid» أو «refunded». لا بوابة دفع: كل شيء تسجيل يدوي.
+ */
+app.post('/api/bookings/:id/deposit', auth.requireAuth, asyncRoute(async (req, res) => {
+  const id = toInt(req.params.id);
+  const body = req.body || {};
+  const action = String(body.action || '').trim();
+  const ref = String(body.ref || body.deposit_ref || '').trim().slice(0, 60) || null;
+
+  if (!id) return fail(res, 400, 'رقم الحجز غير صحيح');
+  if (!['sent', 'paid', 'refunded'].includes(action)) {
+    return fail(res, 400, 'اختر العملية: sent أو paid أو refunded');
+  }
+
+  const booking = await db.get(
+    `SELECT b.*, h.owner_id, h.name AS hall_name FROM bookings b JOIN halls h ON h.id = b.hall_id WHERE b.id = $1`,
+    [id]
+  );
+  if (!booking) return fail(res, 404, 'الحجز غير موجود');
+
+  const isCustomer = booking.customer_id === req.user.id;
+  const isOwner = booking.owner_id === req.user.id;
+  const isAdmin = req.user.role === 'admin';
+  const state = booking.deposit_state || 'none';
+
+  if (action === 'sent' && !isCustomer && !isAdmin) {
+    return fail(res, 403, 'إشعار التحويل يرسله صاحب الحجز');
+  }
+  if (action !== 'sent' && !isOwner && !isAdmin) {
+    return fail(res, 403, 'تسجيل استلام العربون أو رجيه من حق صاحب الصالة فقط');
+  }
+  if (Number(booking.deposit_amount || 0) <= 0) {
+    return fail(res, 409, 'هذه الصالة ما تطلب عربون، وما فيه مبلغ لتسجيله');
+  }
+  if (!['requested', 'confirmed'].includes(booking.status)) {
+    return fail(res, 409, 'هذا الحجز مغلق، ما يمكن تسجيل عربون عليه');
+  }
+
+  const allowed = {
+    sent: ['due'],
+    paid: ['due', 'sent'],
+    refunded: ['sent', 'paid'],
+  };
+  if (!allowed[action].includes(state)) {
+    const message = state === 'paid'
+      ? 'العربون مستلم من قبل'
+      : state === 'refunded'
+        ? 'العربون رجع للعميل من قبل'
+        : 'ما يمكن تنفيذ هذه العملية في حالة العربون الحالية';
+    return fail(res, 409, message);
+  }
+
+  const rows = await db.tx(async (client) => {
+    const current = await client.query(
+      `UPDATE bookings SET deposit_state = $2, deposit_ref = COALESCE($3, deposit_ref),
+              deposit_at = now(), payment_status = $4, notice = $5, updated_at = now()
+        WHERE id = $1 RETURNING status`,
+      [id, action, action === 'sent' ? ref : booking.deposit_ref, DEPOSIT[action].payment, DEPOSIT[action].notice]
+    );
+
+    if (action === 'refunded') {
+      await client.query(
+        `UPDATE bookings SET status = 'cancelled', updated_at = now() WHERE id = $1`,
+        [id]
+      );
+      await client.query(
+        `DELETE FROM hall_dates WHERE hall_id = $1 AND date = $2 AND state <> 'available'`,
+        [booking.hall_id, booking.date]
+      );
+    }
+
+    const full = await client.query(`${BOOKING_SELECT} WHERE b.id = $1`, [id]);
+    return full.rows[0];
+  });
+
+  res.json({ booking: bookingJson(rows), deposit_state: action });
 }));
 
 /* ─────────────────────────── التقييمات ─────────────────────────── */
