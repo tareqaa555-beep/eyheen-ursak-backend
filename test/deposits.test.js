@@ -202,9 +202,23 @@ test('التوفر والعربون والحجز المزدوج', async (t) => {
   });
 
   await t.test('انتقالات العربون غير المسموحة تُرفض', async () => {
+    const late = await call(`/api/bookings/${bookingId}/deposit`, {
+      method: 'POST',
+      token: a.token,
+      body: { action: 'sent' },
+    });
+    assert.equal(late.status, 409, 'العربون المستلم ما يرجع «مُرسل»: ' + JSON.stringify(late.data));
+
+    const stranger = await call(`/api/bookings/${bookingId}/deposit`, {
+      method: 'POST',
+      token: b.token,
+      body: { action: 'sent' },
+    });
+    assert.equal(stranger.status, 403, 'غير صاحب الحجز ما يرسل إشعار العربون');
+
     const again = await call(`/api/bookings/${bookingId}/deposit`, {
       method: 'POST',
-      token: owner.token,
+      token: a.token,
       body: { action: 'sent' },
     });
     assert.equal(again.status, 409, JSON.stringify(again.data));
@@ -214,6 +228,13 @@ test('التوفر والعربون والحجز المزدوج', async (t) => {
       token: owner.token,
       body: { action: 'paid' },
     });
-    assert.equal(twice.status, 409, 'العربون ما ينستلم مرتين');
+    assert.equal(twice.status, 409, 'العربون ما ينستلم مرتين: ' + JSON.stringify(twice.data));
+
+    const ownerSend = await call(`/api/bookings/${bookingId}/deposit`, {
+      method: 'POST',
+      token: owner.token,
+      body: { action: 'sent' },
+    });
+    assert.equal(ownerSend.status, 403, 'إشعار التحويل يرسله العميل فقط');
   });
 });
