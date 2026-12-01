@@ -938,7 +938,7 @@ app.get('/api/packages', asyncRoute(async (req, res) => {
   const q = req.query || {};
   const where = [];
   const params = [];
-  const add = (sql, value) => { params.push(value); where.push(sql.replace('?', `${params.length}`)); };
+  const add = (sql, value) => { params.push(value); where.push(sql.replace('?', `$${params.length}`)); };
 
   if (String(q.mine) === '1') {
     if (!req.user) return fail(res, 401, 'سجّل دخولك أول عشان تشوف باقاتك');
