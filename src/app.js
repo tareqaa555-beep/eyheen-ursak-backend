@@ -343,7 +343,8 @@ app.post('/api/auth/login', loginIpLimiter, loginPhoneLimiter, loginLimiter, asy
   const pin = String(body.pin || '').trim();
 
   // رسالة واحدة لكل حالات الإدخال: لا نكشف إن كان الرقم مسجلاً أو لا.
-  if (!auth.isValidPhone(phone) || !/^\d{4,6}$/.test(pin)) return fail(res, 400, 'اكتب رقم الهاتف والرمز السري');
+  // الرمز قد يكون PIN رقمي أو كلمة مرور يولّدها الأدمن (حتى 72 بايت = حد bcrypt).
+  if (!auth.isValidPhone(phone) || !pin || pin.length > 72) return fail(res, 400, 'اكتب رقم الهاتف والرمز السري');
   if (lockRemaining(phone) > 0) {
     return fail(res, 429, 'محاولات كثيرة على هذا الحساب. انتظر ربع ساعة وجرّب من جديد');
   }
