@@ -127,7 +127,9 @@ function hallJson(row, photos) {
     type: row.type,
     occasion: row.occasion || 'عرس',
     rating: Number(row.rating),
-    phone: row.phone,
+    phone_is_reserved: Boolean(row.phone_is_reserved),
+    /* الرقم المحجوز للدخول فقط — ما يطلع لأي واجهة عميل */
+    phone: row.phone_is_reserved ? '' : row.phone,
     deposit_amount: Number(row.deposit_amount || 0),
     video_url: row.video_url,
     visible: row.visible,
@@ -1684,6 +1686,27 @@ app.patch('/api/admin/halls/:id', requireAdmin, asyncRoute(async (req, res) => {
     params.push(occ);
     sets.push(`occasion = $${params.length}`);
   }
+  /* رقم جديد: نتحقق إنه يمني، ونمسح علامة «رقم محجوز» تلقائياً لو صار رقم حقيقي. */
+  if (body.phone !== undefined) {
+    const raw = String(body.phone || '').trim();
+    const digits = raw ? adminPhone(raw) : '';
+    if (raw && !digits) return fail(res, 400, 'رقم جوال الصالة لازم يكون يمني: 9 أرقام تبدأ بـ7 (مثال 777123456)');
+    params.push(digits || null);
+    sets.push(`phone = $${params.length}`);
+    params.push(isReservedPhone(digits));
+    sets.push(`phone_is_reserved = $${params.length}`);
+  }
+  if (body.name !== undefined) {
+    const nm = String(body.name || '').trim();
+    if (nm.length < 2) return fail(res, 400, 'اسم الصالة مطلوب');
+    params.push(nm);
+    sets.push(`name = $${params.length}`);
+  }
+  if (body.area !== undefined) { params.push(String(body.area || '').trim()); sets.push(`area = $${params.length}`); }
+  if (body.capacity !== undefined) { params.push(toInt(body.capacity, 150)); sets.push(`capacity = $${params.length}`); }
+  if (body.price_from !== undefined) { params.push(toInt(body.price_from, 100000)); sets.push(`price_from = $${params.length}`); }
+  if (body.deposit_amount !== undefined) { params.push(toInt(body.deposit_amount, 0)); sets.push(`deposit_amount = $${params.length}`); }
+  if (body.description !== undefined) { params.push(String(body.description || '').trim() || null); sets.push(`description = $${params.length}`); }
   if (!sets.length) return fail(res, 400, 'ما فيه أي حقل للتحديث');
 
   const row = await db.get(
@@ -1730,6 +1753,10 @@ app.get('/api/admin/users', requireAdmin, asyncRoute(async (req, res) => {
 app.use(require('./routes1c').router);
 
 /* ─────────────────── إضافة الصالات والمزوّدين من لوحة الإدارة ─────────────────── */
+
+/* أرقام الدخول المحفوظة لأصحاب صالات بلا رقم منشور: 77709xxxxx */
+const RESERVED_PHONE_RE = /^77709\d{5}$/;
+const isReservedPhone = (phone) => RESERVED_PHONE_RE.test(String(phone || '').replace(/\D/g, ''));
 
 /* رقم جوال يمني: 9 أرقام تبدأ بـ7 (نقبل 00967/967/+967 ونطبّعها). */
 const YEMEN_PHONE = /^7\d{8}$/;
@@ -1791,7 +1818,8 @@ app.get('/api/admin/halls', requireAdmin, asyncRoute(async (_req, res) => {
     halls.push({
       id: j.id, name: j.name, area: j.area, city: j.city, capacity: j.capacity,
       price_from: j.price_from, deposit_amount: j.deposit_amount, occasion: j.occasion,
-      phone: j.phone, status: j.status, visible: j.visible !== false,
+      phone: row.phone || '', phone_is_reserved: Boolean(row.phone_is_reserved),
+      description: j.description || '', status: j.status, visible: j.visible !== false,
       owner_id: row.owner_id, owner_phone: row.owner_phone || '',
       photos: (j.gallery || []).length,
     });
@@ -1845,13 +1873,14 @@ app.post('/api/admin/halls', requireAdmin, asyncRoute(async (req, res) => {
 
   const row = await db.get(
     `INSERT INTO halls (owner_id, name, city, area, capacity, price_from, description, services_json,
-                        status, type, phone, visible, deposit_amount, occasion)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+                        status, type, phone, visible, deposit_amount, occasion, phone_is_reserved)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
      RETURNING *`,
     [
       ownerId, v.name, v.city, v.area, v.capacity, v.price_from, v.description || null,
       v.services_json || '[]', v.status || 'published', v.type || 'مناسبات', phone,
       v.visible === undefined ? true : v.visible, v.deposit_amount || 0, v.occasion || 'عرس',
+      isReservedPhone(phone),
     ]
   );
   res.status(201).json({ hall: hallJson(row), account });
