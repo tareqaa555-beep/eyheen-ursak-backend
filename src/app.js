@@ -729,13 +729,18 @@ app.post('/api/halls/:id/dates', auth.requireAuth, asyncRoute(async (req, res) =
 
   await db.tx(async (client) => {
     for (const date of dates) {
+      const confirmed = await client.query(
+        `SELECT 1 FROM bookings WHERE hall_id = $1 AND date = $2::date AND status = 'confirmed'`,
+        [id, date]
+      );
+      if (confirmed.rows.length) continue; // لا نلمس يوماً فيه حجز مؤكد
+
       if (state === 'available') {
-        await client.query(`DELETE FROM hall_dates WHERE hall_id = $1 AND date = $2 AND state <> 'booked'`, [id, date]);
+        await client.query('DELETE FROM hall_dates WHERE hall_id = $1 AND date = $2', [id, date]);
       } else {
         await client.query(
           `INSERT INTO hall_dates (hall_id, date, state) VALUES ($1,$2,$3)
-           ON CONFLICT (hall_id, date) DO UPDATE SET state = EXCLUDED.state
-           WHERE hall_dates.state <> 'booked'`,
+           ON CONFLICT (hall_id, date) DO UPDATE SET state = EXCLUDED.state`,
           [id, date, state]
         );
       }
