@@ -17,7 +17,7 @@ app.set('trust proxy', 1);
 app.disable('x-powered-by');
 
 app.use(cors({ origin: '*', methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'] }));
-app.use(express.json({ limit: '256kb' }));
+app.use(express.json({ limit: '12mb' }));  // رفع الصور base64 من الجوال يحتاج مساحة أكبر من 256KB
 
 /* ─────────────────────────── أدوات مساعدة ─────────────────────────── */
 
@@ -53,8 +53,9 @@ function hallJson(row, photos) {
   if (!row) return null;
   const services = parseJson(row.services_json, []);
   const photoList = Array.isArray(photos) ? photos : [];
+  const photoSrc = (p) => (p && (p.url || p.data_url)) || null;
   const gallery = photoList.length
-    ? photoList.map((p) => p.data_url).filter(Boolean)
+    ? photoList.map(photoSrc).filter(Boolean)
     : parseJson(row.gallery_json, []);
   const cover = photoList.map((p) => p).find((p) => p && p.is_cover) || photoList[0] || null;
   return {
@@ -66,13 +67,14 @@ function hallJson(row, photos) {
     area: row.area,
     capacity: row.capacity,
     price_from: row.price_from,
-    cover_url: cover ? cover.data_url : row.cover_url,
+    cover_url: cover ? photoSrc(cover) : row.cover_url,
     gallery,
     photos: photoList.map((p) => ({
       id: p.id,
       position: p.position,
       is_cover: Boolean(p.is_cover),
-      data_url: p.data_url,
+      url: photoSrc(p),
+      data_url: photoSrc(p),
     })),
     views: row.views === undefined || row.views === null ? undefined : Number(row.views),
     description: row.description,
@@ -343,143 +345,27 @@ app.get('/api/halls/:id', asyncRoute(async (req, res) => {
     row.views = Number(row.views || 0) + 1;
   }
 
-  const photos = await db.all(
-    'SELECT id, data_url, position, is_cover FROM hall_photos WHERE hall_id = $1 ORDER BY position ASC, id ASC',
-    [id]
-  );
-
-  res.json({ hall: hallJson(row, photos), ratings, reviews_count: ratings.length });
+  res.json({ hall: hallJson(row, await hallPhotoRows(id)), ratings, reviews_count: ratings.length });
 }));
 
-/* ───────────────────────── صور الصالات ───────────────────────── */
+/* ───────────────────────── صور الصالات ─────────────────────────
+   الصور صارت في جدول photos (bytea) وتُخدم من GET /api/photos/:id.
+   المسارات نفسها (رفع/ترتيب/غلاف/حذف) في src/routes1c.js. */
 
-const MAX_PHOTOS = 12;
-const MAX_PHOTO_BYTES = 400 * 1024;
+const PUBLIC_BASE = String(process.env.PUBLIC_BASE_URL || 'https://eyheen-ursak-backend.onrender.com').replace(/\/+$/, '');
 
-function ownerGuard(hall, user) {
-  return Boolean(hall) && Boolean(user) && (hall.owner_id === user.id || user.role === 'admin');
+async function hallPhotoRows(hallId) {
+  const rows = await db.all(
+    `SELECT id, position, is_cover FROM photos WHERE kind = 'hall' AND ref_id = $1 ORDER BY position ASC, id ASC`,
+    [hallId]
+  );
+  return rows.map((r) => ({
+    id: r.id,
+    url: `${PUBLIC_BASE}/api/photos/${r.id}`,
+    position: r.position,
+    is_cover: r.is_cover,
+  }));
 }
-
-function photoBytes(dataUrl) {
-  const comma = String(dataUrl).indexOf(',');
-  const b64 = comma >= 0 ? String(dataUrl).slice(comma + 1) : '';
-  return Math.floor((b64.length * 3) / 4);
-}
-
-app.get('/api/halls/:id/photos', asyncRoute(async (req, res) => {
-  const id = toInt(req.params.id);
-  if (!id) return fail(res, 400, 'رقم الصالة غير صحيح');
-  const photos = await db.all(
-    'SELECT id, data_url, position, is_cover, created_at FROM hall_photos WHERE hall_id = $1 ORDER BY position ASC, id ASC',
-    [id]
-  );
-  res.json({ hall_id: id, photos, count: photos.length, max: MAX_PHOTOS });
-}));
-
-app.post('/api/halls/:id/photos', auth.requireAuth, asyncRoute(async (req, res) => {
-  const id = toInt(req.params.id);
-  const hall = await db.get('SELECT id, owner_id, cover_url FROM halls WHERE id = $1', [id]);
-  if (!hall) return fail(res, 404, 'الصالة غير موجودة');
-  if (!ownerGuard(hall, req.user)) return fail(res, 403, 'ما عندك صلاحية تضيف صور لهذه الصالة');
-
-  const body = req.body || {};
-  const dataUrl = String(body.data_url || body.dataUrl || body.photo || body.image || '').trim();
-  if (!dataUrl) return fail(res, 400, 'ما وصلت الصورة');
-  if (!/^data:image\/(png|jpe?g|webp);base64,/i.test(dataUrl)) {
-    return fail(res, 400, 'الصورة لازم تكون PNG أو JPG أو WEBP');
-  }
-  if (photoBytes(dataUrl) > MAX_PHOTO_BYTES) {
-    return fail(res, 413, 'الصورة كبيرة، صغّرها قبل الرفع (الحد 400 كيلوبايت)');
-  }
-
-  const count = await db.get('SELECT COUNT(*)::int AS n FROM hall_photos WHERE hall_id = $1', [id]);
-  if (count.n >= MAX_PHOTOS) return fail(res, 409, `أقصى شيء ${MAX_PHOTOS} صورة للصالة، احذف صورة قديمة أول`);
-
-  const isFirst = count.n === 0;
-  const inserted = await db.get(
-    `INSERT INTO hall_photos (hall_id, data_url, position, is_cover)
-     VALUES ($1, $2, $3, $4) RETURNING id, position, is_cover`,
-    [id, dataUrl, count.n, isFirst || Boolean(body.cover)]
-  );
-  if (isFirst || body.cover) {
-    await db.query('UPDATE hall_photos SET is_cover = (id = $2) WHERE hall_id = $1', [id, inserted.id]);
-    await db.query('UPDATE halls SET cover_url = $2 WHERE id = $1', [id, dataUrl]);
-  }
-
-  const photos = await db.all(
-    'SELECT id, data_url, position, is_cover FROM hall_photos WHERE hall_id = $1 ORDER BY position ASC, id ASC',
-    [id]
-  );
-  res.status(201).json({ photo: inserted, photos, count: photos.length });
-}));
-
-app.patch('/api/halls/:id/photos/reorder', auth.requireAuth, asyncRoute(async (req, res) => {
-  const id = toInt(req.params.id);
-  const hall = await db.get('SELECT id, owner_id FROM halls WHERE id = $1', [id]);
-  if (!hall) return fail(res, 404, 'الصالة غير موجودة');
-  if (!ownerGuard(hall, req.user)) return fail(res, 403, 'ما عندك صلاحية تعديل صور هذه الصالة');
-
-  const order = Array.isArray((req.body || {}).order) ? req.body.order.map(toInt).filter(Boolean) : [];
-  if (!order.length) return fail(res, 400, 'أرسل ترتيب الصور');
-
-  await db.tx(async (client) => {
-    for (let i = 0; i < order.length; i += 1) {
-      await client.query('UPDATE hall_photos SET position = $3 WHERE id = $1 AND hall_id = $2', [order[i], id, i]);
-    }
-  });
-
-  const photos = await db.all(
-    'SELECT id, data_url, position, is_cover FROM hall_photos WHERE hall_id = $1 ORDER BY position ASC, id ASC',
-    [id]
-  );
-  res.json({ ok: true, photos });
-}));
-
-app.patch('/api/halls/:id/photos/:pid/cover', auth.requireAuth, asyncRoute(async (req, res) => {
-  const id = toInt(req.params.id);
-  const pid = toInt(req.params.pid);
-  const hall = await db.get('SELECT id, owner_id FROM halls WHERE id = $1', [id]);
-  if (!hall) return fail(res, 404, 'الصالة غير موجودة');
-  if (!ownerGuard(hall, req.user)) return fail(res, 403, 'ما عندك صلاحية تعديل صور هذه الصالة');
-
-  const photo = await db.get('SELECT id, data_url FROM hall_photos WHERE id = $1 AND hall_id = $2', [pid, id]);
-  if (!photo) return fail(res, 404, 'الصورة غير موجودة');
-
-  await db.query('UPDATE hall_photos SET is_cover = (id = $2) WHERE hall_id = $1', [id, pid]);
-  await db.query('UPDATE halls SET cover_url = $2 WHERE id = $1', [id, photo.data_url]);
-
-  res.json({ ok: true, cover_id: pid });
-}));
-
-app.delete('/api/halls/:id/photos/:pid', auth.requireAuth, asyncRoute(async (req, res) => {
-  const id = toInt(req.params.id);
-  const pid = toInt(req.params.pid);
-  const hall = await db.get('SELECT id, owner_id FROM halls WHERE id = $1', [id]);
-  if (!hall) return fail(res, 404, 'الصالة غير موجودة');
-  if (!ownerGuard(hall, req.user)) return fail(res, 403, 'ما عندك صلاحية حذف صور هذه الصالة');
-
-  const removed = await db.get('DELETE FROM hall_photos WHERE id = $1 AND hall_id = $2 RETURNING id, is_cover', [pid, id]);
-  if (!removed) return fail(res, 404, 'الصورة غير موجودة');
-
-  // لو انحذف الغلاف، نرشّح أول صورة تبقى.
-  if (removed.is_cover) {
-    const next = await db.get('SELECT id, data_url FROM hall_photos WHERE hall_id = $1 ORDER BY position ASC, id ASC LIMIT 1', [id]);
-    if (next) {
-      await db.query('UPDATE hall_photos SET is_cover = true WHERE id = $1', [next.id]);
-      await db.query('UPDATE halls SET cover_url = $2 WHERE id = $1', [id, next.data_url]);
-    } else {
-      await db.query('UPDATE halls SET cover_url = NULL WHERE id = $1', [id]);
-    }
-  }
-
-  const photos = await db.all(
-    'SELECT id, data_url, position, is_cover FROM hall_photos WHERE hall_id = $1 ORDER BY position ASC, id ASC',
-    [id]
-  );
-  res.json({ ok: true, photos, count: photos.length });
-}));
-
-/* ───────────────────────── المقاييس ───────────────────────── */
 
 function ratio(part, total) {
   if (!total) return 0;
@@ -1406,7 +1292,66 @@ app.post('/api/jobs/reminders', asyncRoute(async (req, res) => {
     }
   }
 
-  res.json({ ok: true, today, created, skipped, items });
+  // ── تذكيرات طلبات الخدمات المؤكدة (نفس النوافذ 7 أيام ويوم) ──
+  for (const win of windows) {
+    const date = shiftDate(today, win.days);
+    const rows = await db.all(
+      `SELECT r.id,
+              to_char(r.date, 'YYYY-MM-DD') AS date,
+              r.guests,
+              r.slot,
+              s.title AS service_title,
+              s.owner_id AS provider_id,
+              p.name AS provider_name,
+              p.phone AS provider_phone,
+              u.name AS customer_name,
+              u.phone AS customer_phone
+         FROM service_requests r
+         JOIN services s ON s.id = r.service_id
+         JOIN users u ON u.id = r.customer_id
+         LEFT JOIN users p ON p.id = s.owner_id
+        WHERE r.status = 'confirmed' AND r.date = $1::date`,
+      [date]
+    );
+
+    for (const row of rows) {
+      const when = win.days === 1 ? 'بكرة' : `بعد ${win.days} أيام`;
+      const messages = [
+        {
+          role: 'customer',
+          userId: null,
+          phone: row.customer_phone,
+          message: `تذكير ${row.customer_name || ''}: موعدك مع ${row.service_title} ${when} (${row.date}).`,
+        },
+        {
+          role: 'provider',
+          userId: row.provider_id,
+          phone: row.provider_phone,
+          message: `تذكير: عندك موعد مؤكد لخدمة ${row.service_title} ${when} (${row.date}) للعميل ${row.customer_name}.`,
+        },
+      ];
+
+      for (const m of messages) {
+        if (!m.phone && !m.userId) continue;
+        const link = waLinkFor(m.phone, m.message);
+        const inserted = await db.get(
+          `INSERT INTO notifications (booking_id, service_request_id, user_id, kind, role, phone, message, wa_link)
+           VALUES (NULL, $1, $2, $3, $4, $5, $6, $7)
+           ON CONFLICT (kind, service_request_id, role) WHERE service_request_id IS NOT NULL DO NOTHING
+           RETURNING id`,
+          [row.id, m.userId, win.kind, m.role, m.phone, m.message, link]
+        );
+        if (inserted) {
+          created += 1;
+          items.push({ service_request_id: row.id, kind: win.kind, role: m.role, phone: m.phone, message: m.message, wa_link: link });
+        } else {
+          skipped += 1;
+        }
+      }
+    }
+  }
+
+  res.json({ ok: true, today, created, skipped, items, service_requests: items.filter((i) => i.service_request_id).length });
 }));
 
 /* ─────────────────────────── التقييمات ─────────────────────────── */
@@ -1571,6 +1516,9 @@ app.get('/api/admin/users', requireAdmin, asyncRoute(async (req, res) => {
 }));
 
 /* ─────────────────────────── 404 والأخطاء ─────────────────────────── */
+
+/* ───────────────────────── الدفعة 1c: لوحات وطلبات وصور ───────────────────────── */
+app.use(require('./routes1c').router);
 
 app.use('/api', (_req, res) => fail(res, 404, 'المسار غير موجود'));
 

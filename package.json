@@ -12,7 +12,7 @@
     "start": "node scripts/migrate.js && node server.js",
     "migrate": "node scripts/migrate.js",
     "seed": "node scripts/seed.js",
-    "test": "node --test test/slots.test.js test/deposits.test.js test/batch3.test.js"
+    "test": "node --test test/slots.test.js test/deposits.test.js test/batch3.test.js test/batch4.test.js test/phase1c.test.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
@@ -20,6 +20,8 @@
     "express": "^4.21.2",
     "express-rate-limit": "^7.5.0",
     "jsonwebtoken": "^9.0.2",
-    "pg": "^8.23.1"
+    "multer": "^2.5.0",
+    "pg": "^8.23.1",
+    "sharp": "^0.35.6"
   }
 }
