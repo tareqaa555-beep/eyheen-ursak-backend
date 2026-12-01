@@ -126,9 +126,14 @@ async function main() {
   if (serviceCount === 0) {
     for (const [category, title, price, unit, city, photo, description] of SERVICES) {
       await db.query(
-        `INSERT INTO services (category, title, price, phone, city, description, image_url, unit)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-        [category, title, price, '777000333', city, description, `https://images.unsplash.com/${photo}?auto=format&fit=crop&w=900&q=80`, unit]
+        `INSERT INTO services (category, title, price, phone, city, description, image_url, unit, owner_id, deposit_amount)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+        [
+          category, title, price, '777000333', city, description,
+          `https://images.unsplash.com/${photo}?auto=format&fit=crop&w=900&q=80`, unit,
+          owner.id,
+          Math.min(25000, Math.max(5000, Math.round(price / 10))),
+        ]
       );
     }
     console.log(`[زرع] تمت إضافة ${SERVICES.length} خدمة (city = صنعاء).`);
