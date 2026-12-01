@@ -280,9 +280,7 @@ app.get('/api/halls', asyncRoute(async (req, res) => {
   if (q.package_id) {
     add('EXISTS (SELECT 1 FROM packages p WHERE p.hall_id = h.id AND p.id = ? AND p.active = true)', toInt(q.package_id, 0));
   } else if (String(q.package) === '1' || String(q.has_package) === '1') {
-    const ph = `${params.length + 1}`;
-    params.push(true);
-    where.push(`EXISTS (SELECT 1 FROM packages p WHERE p.hall_id = h.id AND p.active = ${ph})`);
+    where.push('EXISTS (SELECT 1 FROM packages p WHERE p.hall_id = h.id AND p.active)');
   }
 
   const date = q.date ? isoDate(q.date) : null;

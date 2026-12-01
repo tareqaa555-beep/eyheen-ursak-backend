@@ -125,6 +125,9 @@ test('الطلب المتعدد والباقات والتذكيرات', async (t
     assert.equal(inGroup.length, 3);
 
     const target = inGroup.find((b) => b.hall_id === halls[0].id);
+    await call(`/api/bookings/${target.id}/deposit`, { method: 'POST', token: aToken, body: { action: 'sent' } });
+    const paid = await call(`/api/bookings/${target.id}/deposit`, { method: 'POST', token: ownerToken, body: { action: 'paid' } });
+    assert.equal(paid.status, 200, JSON.stringify(paid.data));
     const confirmed = await call(`/api/bookings/${target.id}`, {
       method: 'PATCH', token: ownerToken, body: { status: 'confirmed' },
     });
