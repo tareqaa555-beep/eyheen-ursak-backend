@@ -120,6 +120,7 @@ const BOOKING_SELECT = `
          b.deposit_at,
          b.request_group_id,
          b.package_id,
+         b.slot,
          pk.name AS package_name,
          b.created_at
     FROM bookings b
@@ -155,6 +156,7 @@ function bookingJson(row) {
     deposit_ref: row.deposit_ref || null,
     deposit_at: row.deposit_at || null,
     request_group_id: row.request_group_id || null,
+    slot: row.slot || 'full',
     package_id: row.package_id || null,
     package_name: row.package_name || null,
     created_at: row.created_at,
@@ -570,35 +572,61 @@ app.get('/api/halls/:id/dates', asyncRoute(async (req, res) => {
   if (spanDays > 400) return fail(res, 400, 'المدة طويلة، أقصى شيء سنة وشوي');
 
   const explicit = await db.all(
-    `SELECT to_char(date, 'YYYY-MM-DD') AS date, state FROM hall_dates
+    `SELECT to_char(date, 'YYYY-MM-DD') AS date, slot, state FROM hall_dates
       WHERE hall_id = $1 AND date BETWEEN $2::date AND $3::date ORDER BY date`,
     [id, from, to]
   );
   const active = await db.all(
-    `SELECT to_char(date, 'YYYY-MM-DD') AS date, status FROM bookings
+    `SELECT to_char(date, 'YYYY-MM-DD') AS date, slot, status FROM bookings
       WHERE hall_id = $1 AND status IN ('requested','confirmed')
         AND date BETWEEN $2::date AND $3::date`,
     [id, from, to]
   );
-  const map = new Map();
-  for (const row of active) map.set(row.date, row.status === 'confirmed' ? 'booked' : 'hold');
-  for (const row of explicit) {
-    if (row.state === 'available') map.delete(row.date);
-    else if (row.state === 'booked' || !map.has(row.date)) map.set(row.date, row.state);
-  }
-  const dates = [...map.entries()]
-    .map(([date, state]) => ({ date, state }))
-    .sort((a, b) => a.date.localeCompare(b.date));
 
-  // الأيام الحرّة كما تظهر للعميل (بلا حجوزات ولا حظر صاحب الصالة).
-  const busy = new Set(dates.map((d) => d.date));
+  // الخريطة على مستوى (اليوم، الفترة). الحجز «يوم كامل» يشغل الفترتين.
+  const map = new Map();
+  const put = (date, slot, state) => {
+    const slots = slot === 'full' ? ['morning', 'evening'] : [slot];
+    for (const sl of slots) map.set(date + '|' + sl, state);
+  };
+  for (const row of active) put(row.date, row.slot || 'full', row.status === 'confirmed' ? 'booked' : 'hold');
+  for (const row of explicit) {
+    if (row.state === 'available') {
+      const slots = row.slot === 'full' ? ['morning', 'evening'] : [row.slot];
+      for (const sl of slots) map.delete(row.date + '|' + sl);
+    } else {
+      put(row.date, row.slot || 'full', row.state);
+    }
+  }
+
+  const dates = [];
   const free = [];
+  const dayFree = [];
   for (let cursor = new Date(from + 'T00:00:00Z'); cursor <= new Date(to + 'T00:00:00Z'); cursor.setUTCDate(cursor.getUTCDate() + 1)) {
     const day = cursor.toISOString().slice(0, 10);
-    if (!busy.has(day)) free.push(day);
+    const morning = map.get(day + '|morning') || 'available';
+    const evening = map.get(day + '|evening') || 'available';
+    dates.push({ date: day, slot: 'morning', state: morning });
+    dates.push({ date: day, slot: 'evening', state: evening });
+    if (morning === 'available' && evening === 'available') { free.push(day); dayFree.push(day); }
+  }
+  // ملخص لكل يوم: available | partial | hold | booked (للعرض السريع في التقويم).
+  const days = {};
+  for (const d of dates) {
+    const cur = days[d.date] || { date: d.date, morning: 'available', evening: 'available', state: 'available' };
+    cur[d.slot] = d.state;
+    days[d.date] = cur;
+  }
+  for (const key of Object.keys(days)) {
+    const d = days[key];
+    const states = [d.morning, d.evening];
+    d.state = states.every((x) => x === 'booked') ? 'booked'
+      : states.every((x) => x === 'available') ? 'available'
+      : states.some((x) => x === 'booked') ? 'partial'
+      : states.some((x) => x === 'hold') ? 'hold' : 'partial';
   }
 
-  res.json({ hall_id: id, from, to, dates, free, free_count: free.length });
+  res.json({ hall_id: id, from, to, dates, days: Object.values(days), free, free_count: free.length });
 }));
 
 /** امتداد للواجهة: صاحب الصالة يحظر/يفتح مواعيد دفعة واحدة. */
@@ -614,51 +642,67 @@ app.post('/api/halls/:id/dates', auth.requireAuth, asyncRoute(async (req, res) =
   const raw = Array.isArray(body.dates) ? body.dates : [body.date];
   const dates = raw.map(isoDate).filter(Boolean);
   const state = String(body.state || 'booked');
+  const slot = String(body.slot || 'full');
   if (!dates.length) return fail(res, 400, 'اختر التاريخ أول');
   if (!['available', 'booked', 'hold'].includes(state)) return fail(res, 400, 'حالة الموعد غير صحيحة');
+  if (!['morning', 'evening', 'full'].includes(slot)) return fail(res, 400, 'الفترة لازم تكون morning أو evening أو full');
 
+  let skipped = 0;
   await db.tx(async (client) => {
     for (const date of dates) {
+      // لا نلمس فترة فيها حجز مؤكد، ولا نفتح يوماً عليه حجز «يوم كامل».
       const confirmed = await client.query(
-        `SELECT 1 FROM bookings WHERE hall_id = $1 AND date = $2::date AND status = 'confirmed'`,
+        `SELECT slot FROM bookings WHERE hall_id = $1 AND date = $2::date AND status = 'confirmed'`,
         [id, date]
       );
-      if (confirmed.rows.length) continue; // لا نلمس يوماً فيه حجز مؤكد
+      if (confirmed.rows.some((r) => slot === 'full' || (r.slot || 'full') === 'full' || r.slot === slot)) {
+        skipped += 1;
+        continue;
+      }
 
       if (state === 'available') {
-        await client.query('DELETE FROM hall_dates WHERE hall_id = $1 AND date = $2', [id, date]);
+        await client.query('DELETE FROM hall_dates WHERE hall_id = $1 AND date = $2 AND (slot = $3 OR $3 = \'full\' OR slot = \'full\')', [id, date, slot]);
       } else {
         await client.query(
-          `INSERT INTO hall_dates (hall_id, date, state) VALUES ($1,$2,$3)
-           ON CONFLICT (hall_id, date) DO UPDATE SET state = EXCLUDED.state`,
-          [id, date, state]
+          `INSERT INTO hall_dates (hall_id, date, slot, state) VALUES ($1,$2,$3,$4)
+           ON CONFLICT (hall_id, date, slot) DO UPDATE SET state = EXCLUDED.state`,
+          [id, date, slot, state]
         );
       }
     }
   });
 
-  res.json({ ok: true, hall_id: id, count: dates.length, state });
+  res.json({ ok: true, hall_id: id, count: dates.length, skipped, state, slot });
 }));
 
 /* ─────────────────────────── الحجوزات ─────────────────────────── */
 
 const BUSY = 'هذا اليوم محجوز أو عليه طلب قيد المراجعة، اختر يوماً آخر';
+const BUSY_FULL = 'هذا اليوم فيه حجز في إحدى الفترتين، فما ينفع تحجزه يوم كامل — اختر يوماً آخر أو احجز الفترة الفاضية';
+const BUSY_SLOT = 'هذه الفترة محجوزة، جرّب الفترة الثانية في نفس اليوم أو يوم ثاني';
 
 /** إنشاء حجز واحد داخل معاملة قائمة. يرجع {row} أو {conflict}. */
 async function placeBooking(client, opts) {
   const { userId, hall, date, guests, note, pack, eventType, packageId, groupId, pkg } = opts;
+  const slot = ['morning', 'evening', 'full'].includes(String(opts.slot)) ? String(opts.slot) : 'full';
+  const covers = (existing) => slot === 'full' || existing === 'full' || existing === slot;
 
+  // الحظر اليدوي من صاحب الصالة: «يوم كامل» يمنع أي فترة، والفترة تمنع نفسها واليوم الكامل.
   const blocked = await client.query(
-    `SELECT state FROM hall_dates WHERE hall_id = $1 AND date = $2 AND state IN ('booked','hold')`,
+    `SELECT slot, state FROM hall_dates WHERE hall_id = $1 AND date = $2 AND state IN ('booked','hold')`,
     [hall.id, date]
   );
-  if (blocked.rows.length) return { conflict: BUSY };
+  if (blocked.rows.some((r) => covers(r.slot || 'full'))) {
+    return { conflict: slot === 'full' ? BUSY_FULL : BUSY_SLOT };
+  }
 
   const active = await client.query(
-    `SELECT 1 FROM bookings WHERE hall_id = $1 AND date = $2 AND status IN ('requested','confirmed')`,
+    `SELECT slot FROM bookings WHERE hall_id = $1 AND date = $2 AND status IN ('requested','confirmed')`,
     [hall.id, date]
   );
-  if (active.rows.length) return { conflict: BUSY };
+  if (active.rows.some((r) => covers(r.slot || 'full'))) {
+    return { conflict: slot === 'full' ? BUSY_FULL : BUSY_SLOT };
+  }
 
   const deposit = pkg && pkg.deposit_amount !== null && pkg.deposit_amount !== undefined
     ? Number(pkg.deposit_amount)
@@ -668,9 +712,9 @@ async function placeBooking(client, opts) {
   let inserted;
   try {
     inserted = await client.query(
-      `INSERT INTO bookings (hall_id, customer_id, date, guests, note, status, pack, event_type, price,
+      `INSERT INTO bookings (hall_id, customer_id, date, slot, guests, note, status, pack, event_type, price,
                              payment_status, notice, deposit_state, deposit_amount, package_id, request_group_id)
-       VALUES ($1,$2,$3,$4,$5,'requested',$6,$7,$8,$9,$10,$11,$12,$13,$14)
+       VALUES ($1,$2,$3,$15,$4,$5,'requested',$6,$7,$8,$9,$10,$11,$12,$13,$14)
        RETURNING id`,
       [
         hall.id, userId, date, guests, String(note || '').trim() || null,
@@ -683,6 +727,7 @@ async function placeBooking(client, opts) {
         deposit,
         packageId || null,
         groupId || null,
+        slot,
       ]
     );
   } catch (err) {
@@ -691,9 +736,9 @@ async function placeBooking(client, opts) {
   }
 
   await client.query(
-    `INSERT INTO hall_dates (hall_id, date, state) VALUES ($1,$2,'hold')
-     ON CONFLICT (hall_id, date) DO UPDATE SET state = 'hold' WHERE hall_dates.state <> 'booked'`,
-    [hall.id, date]
+    `INSERT INTO hall_dates (hall_id, date, slot, state) VALUES ($1,$2,$3,'hold')
+     ON CONFLICT (hall_id, date, slot) DO UPDATE SET state = 'hold' WHERE hall_dates.state <> 'booked'`,
+    [hall.id, date, slot]
   );
 
   const row = await client.query(`${BOOKING_SELECT} WHERE b.id = $1`, [inserted.rows[0].id]);
@@ -722,6 +767,7 @@ function parseBookingBody(body) {
     price: body.price,
     packageId: toInt(body.package_id !== undefined ? body.package_id : body.packageId, 0) || null,
     groupId: String(body.request_group_id || body.group_id || '').trim().slice(0, 40) || null,
+    slot: ['morning', 'evening', 'full'].includes(String(body.slot)) ? String(body.slot) : 'full',
   };
 }
 
@@ -742,6 +788,7 @@ app.post('/api/bookings', auth.requireAuth, asyncRoute(async (req, res) => {
   const outcome = await db.tx((client) => placeBooking(client, {
     userId: req.user.id, hall, date: p.date, guests: p.guests, note: p.note, pack: p.pack,
     eventType: p.eventType, price: p.price, packageId: p.packageId, groupId: p.groupId, pkg: resolved.pkg,
+    slot: p.slot,
   }));
 
   if (outcome.conflict) return fail(res, 409, outcome.conflict);
@@ -786,7 +833,7 @@ app.post('/api/bookings/multi', auth.requireAuth, asyncRoute(async (req, res) =>
 
     const outcome = await db.tx((client) => placeBooking(client, {
       userId: req.user.id, hall, date, guests, note: p.note, pack: p.pack,
-      eventType: p.eventType, price: p.price, packageId: p.packageId, groupId, pkg,
+      eventType: p.eventType, price: p.price, packageId: p.packageId, groupId, pkg, slot: p.slot,
     }));
 
     if (outcome.conflict) {
