@@ -117,6 +117,14 @@ async function prepareImage(buffer, mime) {
     return { mime: type, bytes: buffer };
   }
 
+  try {
+    await sharp(buffer, { failOn: 'none' }).metadata();
+  } catch (_) {
+    const err = new Error('ما قدرنا نقرأ الصورة — تأكد إنها صورة JPG أو PNG سليمة');
+    err.status = 415;
+    throw err;
+  }
+
   const qualities = [82, 74, 66, 58, 50, 42];
   const widths = [1600, 1280, 1024, 800];
   let last = null;

@@ -37,7 +37,7 @@ async function login(phone, pin) {
 
 /** صورة JPEG صغيرة (1×1) لاختبار الرفع. */
 const TINY_JPEG =
-  '/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFQABAQAAAAAAAAAAAAAAAAAAAAf/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AmAA/9k=';
+  '/9j/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCABAAEADASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAT/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAAAAf/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCQAUEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB//Z';
 
 test('الدفعة 1c — أدوار ولوحات وطلبات وصور وتذكيرات', async (t) => {
   const admin = await login('777000000', '1234');
@@ -149,7 +149,7 @@ test('الدفعة 1c — أدوار ولوحات وطلبات وصور وتذك
 
     // المزوّد ما يغيّر حالته بنفسه
     const selfStatus = await call('PATCH', '/api/provider/me', { token: providerToken, body: { status: 'hidden' } });
-    assert.equal(selfStatus.status, 200);
+    assert.equal(selfStatus.status, 400, 'المزوّد ما يغيّر حالته — الطلب مرفوض');
     const still = await call('GET', '/api/provider/me', { token: providerToken });
     assert.equal(still.json.provider.status, 'published', 'حالة المزوّد بيد المدير فقط');
 
