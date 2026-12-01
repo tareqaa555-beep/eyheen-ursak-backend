@@ -1741,4 +1741,235 @@ app.use((err, _req, res, _next) => {
   res.status(status).json({ error: status >= 500 ? 'صار خطأ في الخادم، جرّب بعد شوي' : err.message });
 });
 
+
+/* ─────────────────── إضافة الصالات والمزوّدين من لوحة الإدارة ─────────────────── */
+
+/* رقم جوال يمني: 9 أرقام تبدأ بـ7 (نقبل 00967/967/+967 ونطبّعها). */
+const YEMEN_PHONE = /^7\d{8}$/;
+function adminPhone(value) {
+  const digits = auth.normalizePhone(value);
+  return YEMEN_PHONE.test(digits) ? digits : null;
+}
+
+/* حساب مالك صالة أو مزوّد خدمة: ننشئه هنا أو نربط حساباً موجوداً بنفس الدور. */
+async function adminAccount({ phone, pin, name, role }) {
+  const digits = adminPhone(phone);
+  if (!digits) return { error: 'رقم الجوال لازم يكون يمني: 9 أرقام تبدأ بـ7 (مثال 777123456)' };
+  if (!/^\d{6}$/.test(String(pin || ''))) return { error: 'الرمز السري لازم 6 أرقام بالضبط' };
+  const exists = await db.get('SELECT id, role, phone FROM users WHERE phone = $1', [digits]);
+  if (exists) {
+    if (String(exists.role) === role) {
+      return { user: { id: exists.id, phone: exists.phone, role: exists.role, existing: true } };
+    }
+    return { error: 'هذا الرقم مسجّل بدور ثاني — استخدم رقماً غيره' };
+  }
+  const hash = await auth.hashPin(String(pin));
+  const row = await db.get(
+    `INSERT INTO users (phone, name, pin_hash, role) VALUES ($1,$2,$3,$4)
+     RETURNING id, phone, name, role`,
+    [digits, String(name || '').trim().slice(0, 60) || digits, hash, role]
+  );
+  return { user: { id: row.id, phone: row.phone, name: row.name, role: row.role, created: true } };
+}
+
+
+/* شكل مختصر للمزوّد يرجع للإدارة بعد الإضافة/التعديل. */
+function adminProviderJson(row, prices) {
+  return {
+    id: row.id,
+    name: row.title,
+    title: row.title,
+    category: row.category,
+    area: row.area || '',
+    city: row.city || 'صنعاء',
+    phone: row.phone || '',
+    description: row.description || '',
+    status: row.status,
+    owner_id: row.owner_id || null,
+    price: Number(row.price) || 0,
+    prices: (prices || []).map((p) => ({ label: p.title, amount: Number(p.price) || 0, unit: p.unit || '' })),
+  };
+}
+
+/* GET /api/admin/halls — كل الصالات (حتى المخفية) للوحة الإدارة. */
+app.get('/api/admin/halls', requireAdmin, asyncRoute(async (_req, res) => {
+  const rows = await db.all(
+    `SELECT h.*, u.phone AS owner_phone, u.name AS owner_name
+       FROM halls h LEFT JOIN users u ON u.id = h.owner_id
+      ORDER BY h.id DESC LIMIT 300`
+  );
+  const halls = [];
+  for (const row of rows) {
+    const j = hallJson(row);
+    halls.push({
+      id: j.id, name: j.name, area: j.area, city: j.city, capacity: j.capacity,
+      price_from: j.price_from, deposit_amount: j.deposit_amount, occasion: j.occasion,
+      phone: j.phone, status: j.status, visible: j.visible !== false,
+      owner_id: row.owner_id, owner_phone: row.owner_phone || '',
+      photos: (j.gallery || []).length,
+    });
+  }
+  res.json({ halls, count: halls.length });
+}));
+
+/* GET /api/admin/providers — كل المزوّدين (حتى المخفيين) مع أسعارهم. */
+app.get('/api/admin/providers', requireAdmin, asyncRoute(async (_req, res) => {
+  const rows = await db.all(`SELECT * FROM services ORDER BY id DESC LIMIT 300`);
+  const providers = [];
+  for (const row of rows) {
+    const prices = await db.all(
+      'SELECT id, title, price, unit, position FROM provider_prices WHERE service_id = $1 ORDER BY position ASC, id ASC',
+      [row.id]
+    );
+    providers.push(adminProviderJson(row, prices));
+  }
+  res.json({ providers, count: providers.length });
+}));
+
+/* POST /api/admin/halls — صالة جديدة، مع حساب مالك اختياري. */
+app.post('/api/admin/halls', requireAdmin, asyncRoute(async (req, res) => {
+  const body = req.body || {};
+  const parsed = hallPayload({ ...body, city: body.city || 'صنعاء' });
+  if (parsed.error) return fail(res, 400, parsed.error);
+  const v = parsed.value;
+
+  let phone = null;
+  if (v.phone) {
+    phone = adminPhone(v.phone);
+    if (!phone) return fail(res, 400, 'رقم جوال الصالة لازم يكون يمني: 9 أرقام تبدأ بـ7 (مثال 777123456)');
+  }
+
+  const dup = await db.get(
+    `SELECT id FROM halls WHERE lower(trim(name)) = lower(trim($1)) AND coalesce(phone,'') = coalesce($2,'')`,
+    [v.name, phone || '']
+  );
+  if (dup) return fail(res, 409, 'فيه صالة بنفس الاسم والرقم — عدّل القديمة بدل ما تضيف نسخة ثانية');
+
+  let account = null;
+  let ownerId = req.user.id;
+  if (body.account && (body.account.phone || body.account.pin)) {
+    const made = await adminAccount({
+      phone: body.account.phone, pin: body.account.pin, name: v.name, role: 'owner',
+    });
+    if (made.error) return fail(res, 400, made.error);
+    account = made.user;
+    ownerId = made.user.id;
+  }
+
+  const row = await db.get(
+    `INSERT INTO halls (owner_id, name, city, area, capacity, price_from, description, services_json,
+                        status, type, phone, visible, deposit_amount, occasion)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+     RETURNING *`,
+    [
+      ownerId, v.name, v.city, v.area, v.capacity, v.price_from, v.description || null,
+      v.services_json || '[]', v.status || 'published', v.type || 'مناسبات', phone,
+      v.visible === undefined ? true : v.visible, v.deposit_amount || 0, v.occasion || 'عرس',
+    ]
+  );
+  res.status(201).json({ hall: hallJson(row), account });
+}));
+
+/* POST /api/admin/providers — مزوّد خدمة جديد مع حتى 3 أسعار، وحساب اختياري. */
+app.post('/api/admin/providers', requireAdmin, asyncRoute(async (req, res) => {
+  const body = req.body || {};
+  const title = String(body.name || body.title || '').trim();
+  const category = String(body.category || '').trim();
+  const area = String(body.area || '').trim();
+  const city = String(body.city || 'صنعاء').trim() || 'صنعاء';
+  const description = String(body.description || '').trim();
+  const unit = String(body.unit || 'الحجز').trim() || 'الحجز';
+
+  if (title.length < 2) return fail(res, 400, 'اسم المزوّد مطلوب');
+  if (!category) return fail(res, 400, 'اختر قسم الخدمة');
+
+  let phone = null;
+  if (body.phone) {
+    phone = adminPhone(body.phone);
+    if (!phone) return fail(res, 400, 'رقم جوال المزوّد لازم يكون يمني: 9 أرقام تبدأ بـ7 (مثال 777123456)');
+  }
+
+  const prices = (Array.isArray(body.prices) ? body.prices : [])
+    .map((p) => ({
+      title: String((p && p.label) || (p && p.title) || '').trim().slice(0, 40) || 'السعر',
+      price: toInt(p && (p.amount !== undefined ? p.amount : p.price), 0),
+      unit: String((p && p.unit) || unit).trim() || unit,
+    }))
+    .filter((p) => p.price > 0)
+    .slice(0, 3);
+  if (!prices.length) return fail(res, 400, 'حدد سعر واحد على الأقل');
+
+  const dup = await db.get(
+    `SELECT id FROM services WHERE lower(trim(title)) = lower(trim($1)) AND coalesce(phone,'') = coalesce($2,'')`,
+    [title, phone || '']
+  );
+  if (dup) return fail(res, 409, 'فيه مزوّد بنفس الاسم والرقم — عدّل القديم بدل ما تضيف نسخة ثانية');
+
+  let account = null;
+  let ownerId = req.user.id;
+  if (body.account && (body.account.phone || body.account.pin)) {
+    const made = await adminAccount({
+      phone: body.account.phone, pin: body.account.pin, name: title, role: 'provider',
+    });
+    if (made.error) return fail(res, 400, made.error);
+    account = made.user;
+    ownerId = made.user.id;
+  }
+
+  const svc = await db.get(
+    `INSERT INTO services (owner_id, category, title, price, phone, city, area, description, unit, status)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'published')
+     RETURNING *`,
+    [ownerId, category, title, prices[0].price, phone, city, area || null, description || null, prices[0].unit]
+  );
+  for (let i = 0; i < prices.length; i += 1) {
+    await db.query(
+      `INSERT INTO provider_prices (service_id, title, price, unit, position) VALUES ($1,$2,$3,$4,$5)`,
+      [svc.id, prices[i].title, prices[i].price, prices[i].unit, i]
+    );
+  }
+  res.status(201).json({ provider: adminProviderJson(svc, prices), account });
+}));
+
+/* PATCH /api/admin/providers/:id — إظهار/إخفاء المزوّد أو تعديل بياناته. */
+app.patch('/api/admin/providers/:id', requireAdmin, asyncRoute(async (req, res) => {
+  const id = toInt(req.params.id);
+  const body = req.body || {};
+  const sets = [];
+  const params = [id];
+  if (body.status !== undefined) {
+    const st = String(body.status);
+    if (!['published', 'hidden'].includes(st)) return fail(res, 400, 'حالة المزوّد لازم تكون published أو hidden');
+    params.push(st);
+    sets.push(`status = $${params.length}`);
+  }
+  if (body.name !== undefined) {
+    const t = String(body.name).trim();
+    if (t.length < 2) return fail(res, 400, 'اسم المزوّد مطلوب');
+    params.push(t);
+    sets.push(`title = $${params.length}`);
+  }
+  if (body.category !== undefined) { params.push(String(body.category).trim()); sets.push(`category = $${params.length}`); }
+  if (body.area !== undefined) { params.push(String(body.area).trim() || null); sets.push(`area = $${params.length}`); }
+  if (body.phone !== undefined) {
+    const ph = body.phone ? adminPhone(body.phone) : null;
+    if (body.phone && !ph) return fail(res, 400, 'رقم الجوال لازم يكون يمني: 9 أرقام تبدأ بـ7');
+    params.push(ph);
+    sets.push(`phone = $${params.length}`);
+  }
+  if (body.description !== undefined) { params.push(String(body.description).trim() || null); sets.push(`description = $${params.length}`); }
+  if (!sets.length) return fail(res, 400, 'ما فيه أي حقل للتحديث');
+
+  const row = await db.get(
+    `UPDATE services SET ${sets.join(', ')} WHERE id = $1 RETURNING *`,
+    params
+  );
+  if (!row) return fail(res, 404, 'المزوّد غير موجود');
+  const savedPrices = await db.all(
+    'SELECT id, title, price, unit, position FROM provider_prices WHERE service_id = $1 ORDER BY position ASC, id ASC',
+    [id]
+  );
+  res.json({ provider: adminProviderJson(row, savedPrices) });
+}));
+
 module.exports = { app };
