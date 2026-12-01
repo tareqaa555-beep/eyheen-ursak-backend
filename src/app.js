@@ -10,6 +10,7 @@ const cors = require('cors');
 const rateLimit = require('express-rate-limit');
 
 const db = require('./db');
+const avail = require('./availability');
 const auth = require('./auth');
 
 const app = express();
@@ -583,50 +584,11 @@ app.get('/api/halls/:id/dates', asyncRoute(async (req, res) => {
     [id, from, to]
   );
 
-  // الخريطة على مستوى (اليوم، الفترة). الحجز «يوم كامل» يشغل الفترتين.
-  const map = new Map();
-  const put = (date, slot, state) => {
-    const slots = slot === 'full' ? ['morning', 'evening'] : [slot];
-    for (const sl of slots) map.set(date + '|' + sl, state);
-  };
-  for (const row of active) put(row.date, row.slot || 'full', row.status === 'confirmed' ? 'booked' : 'hold');
-  for (const row of explicit) {
-    if (row.state === 'available') {
-      const slots = row.slot === 'full' ? ['morning', 'evening'] : [row.slot];
-      for (const sl of slots) map.delete(row.date + '|' + sl);
-    } else {
-      put(row.date, row.slot || 'full', row.state);
-    }
-  }
+  const map = avail.buildSlotMap(explicit, active);
+  const expanded = avail.expandDates(map, from, to);
+  const { dates, days, free } = expanded;
 
-  const dates = [];
-  const free = [];
-  const dayFree = [];
-  for (let cursor = new Date(from + 'T00:00:00Z'); cursor <= new Date(to + 'T00:00:00Z'); cursor.setUTCDate(cursor.getUTCDate() + 1)) {
-    const day = cursor.toISOString().slice(0, 10);
-    const morning = map.get(day + '|morning') || 'available';
-    const evening = map.get(day + '|evening') || 'available';
-    dates.push({ date: day, slot: 'morning', state: morning });
-    dates.push({ date: day, slot: 'evening', state: evening });
-    if (morning === 'available' && evening === 'available') { free.push(day); dayFree.push(day); }
-  }
-  // ملخص لكل يوم: available | partial | hold | booked (للعرض السريع في التقويم).
-  const days = {};
-  for (const d of dates) {
-    const cur = days[d.date] || { date: d.date, morning: 'available', evening: 'available', state: 'available' };
-    cur[d.slot] = d.state;
-    days[d.date] = cur;
-  }
-  for (const key of Object.keys(days)) {
-    const d = days[key];
-    const states = [d.morning, d.evening];
-    d.state = states.every((x) => x === 'booked') ? 'booked'
-      : states.every((x) => x === 'available') ? 'available'
-      : states.some((x) => x === 'booked') ? 'partial'
-      : states.some((x) => x === 'hold') ? 'hold' : 'partial';
-  }
-
-  res.json({ hall_id: id, from, to, dates, days: Object.values(days), free, free_count: free.length });
+  res.json({ hall_id: id, from, to, dates, days, free, free_count: expanded.free_count });
 }));
 
 /** امتداد للواجهة: صاحب الصالة يحظر/يفتح مواعيد دفعة واحدة. */
@@ -677,32 +639,19 @@ app.post('/api/halls/:id/dates', auth.requireAuth, asyncRoute(async (req, res) =
 
 /* ─────────────────────────── الحجوزات ─────────────────────────── */
 
-const BUSY = 'هذا اليوم محجوز أو عليه طلب قيد المراجعة، اختر يوماً آخر';
-const BUSY_FULL = 'هذا اليوم فيه حجز في إحدى الفترتين، فما ينفع تحجزه يوم كامل — اختر يوماً آخر أو احجز الفترة الفاضية';
-const BUSY_SLOT = 'هذه الفترة محجوزة، جرّب الفترة الثانية في نفس اليوم أو يوم ثاني';
+const BUSY = avail.MSG.BUSY;
+const BUSY_FULL = avail.MSG.FULL;
+const BUSY_SLOT = avail.MSG.SLOT;
 
 /** إنشاء حجز واحد داخل معاملة قائمة. يرجع {row} أو {conflict}. */
 async function placeBooking(client, opts) {
   const { userId, hall, date, guests, note, pack, eventType, packageId, groupId, pkg } = opts;
-  const slot = ['morning', 'evening', 'full'].includes(String(opts.slot)) ? String(opts.slot) : 'full';
-  const covers = (existing) => slot === 'full' || existing === 'full' || existing === slot;
-
-  // الحظر اليدوي من صاحب الصالة: «يوم كامل» يمنع أي فترة، والفترة تمنع نفسها واليوم الكامل.
-  const blocked = await client.query(
-    `SELECT slot, state FROM hall_dates WHERE hall_id = $1 AND date = $2 AND state IN ('booked','hold')`,
-    [hall.id, date]
-  );
-  if (blocked.rows.some((r) => covers(r.slot || 'full'))) {
-    return { conflict: slot === 'full' ? BUSY_FULL : BUSY_SLOT };
-  }
-
-  const active = await client.query(
-    `SELECT slot FROM bookings WHERE hall_id = $1 AND date = $2 AND status IN ('requested','confirmed')`,
-    [hall.id, date]
-  );
-  if (active.rows.some((r) => covers(r.slot || 'full'))) {
-    return { conflict: slot === 'full' ? BUSY_FULL : BUSY_SLOT };
-  }
+  const slot = avail.normalizeSlot(opts.slot);
+  const clash = await avail.checkAvailability(client, {
+    datesTable: 'hall_dates', idColumn: 'hall_id', id: hall.id,
+    bookingsTable: 'bookings', bookingIdColumn: 'hall_id', date, slot,
+  });
+  if (clash) return clash;
 
   const deposit = pkg && pkg.deposit_amount !== null && pkg.deposit_amount !== undefined
     ? Number(pkg.deposit_amount)
@@ -739,7 +688,7 @@ async function placeBooking(client, opts) {
     `INSERT INTO hall_dates (hall_id, date, slot, state) VALUES ($1,$2,$3,'hold')
      ON CONFLICT (hall_id, date, slot) DO UPDATE SET state = 'hold' WHERE hall_dates.state <> 'booked'`,
     [hall.id, date, slot]
-  );
+  ); // نفس شكل lockSlot لكن بـhold
 
   const row = await client.query(`${BOOKING_SELECT} WHERE b.id = $1`, [inserted.rows[0].id]);
   return { row: row.rows[0] };
@@ -847,7 +796,37 @@ app.post('/api/bookings/multi', auth.requireAuth, asyncRoute(async (req, res) =>
     return fail(res, 409, 'التاريخ محجوز في الصالات المختارة كلها، جرّب تاريخ ثاني أو صالة ثانية');
   }
 
-  res.status(201).json({ group_id: groupId, date, created, skipped, count: created.length });
+  // مقدم خدمة مع الصالة في نفس الطلب: خدمة أو أكثر بنفس التاريخ والفترة.
+  const rawServices = Array.isArray(body.service_ids) ? body.service_ids : (Array.isArray(body.services) ? body.services : []);
+  const serviceIds = [...new Set(rawServices.map((x) => toInt(x)).filter(Boolean))];
+  const createdServices = [];
+  if (serviceIds.length > 3) return fail(res, 400, 'أقصى شيء ثلاث خدمات في الطلب الواحد');
+  for (const sid of serviceIds) {
+    const svc = await db.get('SELECT id, title, status, price, deposit_amount FROM services WHERE id = $1', [sid]);
+    if (!svc) { skipped.push({ service_id: sid, reason: 'مقدم الخدمة غير موجود' }); continue; }
+    if (svc.status !== 'published') {
+      skipped.push({ service_id: sid, service_title: svc.title, reason: 'مقدم الخدمة غير متاح للحجز حالياً' });
+      continue;
+    }
+    const busy = await avail.checkAvailability(db, {
+      datesTable: 'provider_dates', idColumn: 'service_id', id: sid,
+      bookingsTable: 'service_requests', bookingIdColumn: 'service_id', date, slot: p.slot,
+    });
+    if (busy) { skipped.push({ service_id: sid, service_title: svc.title, reason: busy.conflict }); continue; }
+    const deposit = Number(svc.deposit_amount || 0);
+    const reqRow = await db.get(
+      `INSERT INTO service_requests (service_id, customer_id, date, slot, guests, note, status, price, deposit_state, deposit_amount, request_group_id)
+       VALUES ($1,$2,$3,$4,$5,$6,'requested',$7,$8,$9,$10) RETURNING id`,
+      [sid, req.user.id, date, p.slot, guests, p.note ? String(p.note).slice(0, 500) : null,
+        Number(svc.price || 0), deposit > 0 ? 'due' : 'none', deposit, groupId]
+    );
+    createdServices.push({ id: reqRow.id, service_id: sid, service_title: svc.title, slot: p.slot, deposit_amount: deposit });
+  }
+
+  res.status(201).json({
+    group_id: groupId, date, slot: p.slot, created, skipped, count: created.length,
+    services: createdServices, services_count: createdServices.length,
+  });
 }));
 
 app.get('/api/bookings/mine', auth.requireAuth, asyncRoute(async (req, res) => {
@@ -916,11 +895,9 @@ app.patch('/api/bookings/:id', auth.requireAuth, asyncRoute(async (req, res) => 
     );
 
     if (wanted === 'confirmed') {
-      await client.query(
-        `INSERT INTO hall_dates (hall_id, date, slot, state) VALUES ($1,$2,$3,'booked')
-         ON CONFLICT (hall_id, date, slot) DO UPDATE SET state = 'booked'`,
-        [booking.hall_id, booking.date, booking.slot || 'full']
-      );
+      await avail.lockSlot(client, {
+        datesTable: 'hall_dates', idColumn: 'hall_id', id: booking.hall_id, date: booking.date, slot: booking.slot,
+      });
 
       // طلب متعدد الصالات: أول تأكيد يفوز ويلغي طلبات المجموعة الباقية.
       if (booking.request_group_id) {
@@ -930,20 +907,20 @@ app.patch('/api/bookings/:id', auth.requireAuth, asyncRoute(async (req, res) => 
                   notice = 'تم حجز هذا التاريخ في صالة أخرى من نفس طلبك، فانلغى الطلب هنا.',
                   updated_at = now()
             WHERE request_group_id = $1 AND id <> $2 AND status = 'requested'
-            RETURNING id, hall_id, to_char(date, 'YYYY-MM-DD') AS date`,
+            RETURNING id, hall_id, slot, to_char(date, 'YYYY-MM-DD') AS date`,
           [booking.request_group_id, booking.id]
         );
         for (const s of siblings.rows) {
           await client.query(
-            `DELETE FROM hall_dates WHERE hall_id = $1 AND date = $2::date AND state = 'hold'`,
-            [s.hall_id, s.date]
+            `DELETE FROM hall_dates WHERE hall_id = $1 AND date = $2::date AND slot = $3 AND state = 'hold'`,
+            [s.hall_id, s.date, s.slot || 'full']
           );
         }
       }
     } else if (wanted === 'rejected' || wanted === 'cancelled') {
       await client.query(
-        `DELETE FROM hall_dates WHERE hall_id = $1 AND date = $2 AND state = 'hold'`,
-        [booking.hall_id, booking.date]
+        `DELETE FROM hall_dates WHERE hall_id = $1 AND date = $2 AND slot = $3 AND state = 'hold'`,
+        [booking.hall_id, booking.date, booking.slot || 'full']
       );
     }
 

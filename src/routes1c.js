@@ -17,6 +17,7 @@ const crypto = require('node:crypto');
 
 const db = require('./db');
 const auth = require('./auth');
+const avail = require('./availability');
 
 let sharp = null;
 try { sharp = require('sharp'); } catch (_) { sharp = null; }
@@ -536,22 +537,7 @@ async function providerDates(serviceId, from, to) {
       WHERE service_id = $1 AND date BETWEEN $2::date AND $3::date AND status IN ('requested','confirmed')`,
     [serviceId, from, to]
   );
-  const map = new Map();
-  const key = (d, s) => `${d}|${s}`;
-  for (const row of blocked) {
-    if (row.state === 'available') continue;
-    map.set(key(row.date, row.slot), row.state === 'booked' ? 'booked' : 'hold');
-  }
-  for (const row of busy) {
-    map.set(key(row.date, row.slot), row.status === 'confirmed' ? 'booked' : 'hold');
-  }
-  const dates = [];
-  for (let d = from; d <= to; d = shiftDate(d, 1)) {
-    for (const slot of ['morning', 'evening']) {
-      dates.push({ date: d, slot, state: map.get(key(d, slot)) || 'available' });
-    }
-  }
-  return dates;
+  return avail.expandDates(avail.buildSlotMap(blocked, busy), from, to);
 }
 
 router.get('/api/provider/dates', providerOnly, asyncRoute(async (req, res) => {
@@ -560,14 +546,8 @@ router.get('/api/provider/dates', providerOnly, asyncRoute(async (req, res) => {
   const today = new Date().toISOString().slice(0, 10);
   const from = isoDate(req.query.from) || today;
   const to = isoDate(req.query.to) || shiftDate(from, 90);
-  const dates = await providerDates(found.row.id, from, to);
-  res.json({
-    service_id: found.row.id,
-    from,
-    to,
-    dates,
-    free_count: dates.filter((d) => d.state === 'available').length,
-  });
+  const cal = await providerDates(found.row.id, from, to);
+  res.json({ service_id: found.row.id, from, to, dates: cal.dates, days: cal.days, free: cal.free, free_count: cal.free_count });
 }));
 
 router.post('/api/provider/dates', providerOnly, asyncRoute(async (req, res) => {
@@ -581,14 +561,28 @@ router.post('/api/provider/dates', providerOnly, asyncRoute(async (req, res) => 
   const list = Array.isArray(body.dates) ? body.dates : [body.date];
   const clean = list.map(isoDate).filter(Boolean);
   if (!clean.length) return fail(res, 400, 'أرسل تاريخاً صحيحاً');
+  let skipped = 0;
   for (const date of clean) {
-    await db.query(
-      `INSERT INTO provider_dates (service_id, date, slot, state) VALUES ($1,$2,$3,$4)
-       ON CONFLICT (service_id, date, slot) DO UPDATE SET state = EXCLUDED.state`,
-      [found.row.id, date, slot, state]
-    );
+    if (state === 'available') {
+      const confirmed = await db.all(
+        `SELECT slot FROM service_requests WHERE service_id = $1 AND date = $2::date AND status = 'confirmed'`,
+        [found.row.id, date]
+      );
+      if (confirmed.some((r) => avail.covers(r.slot || 'full', slot))) { skipped += 1; continue; }
+      await db.query(
+        `DELETE FROM provider_dates WHERE service_id = $1 AND date = $2 AND (slot = $3 OR $3 = 'full' OR slot = 'full')`,
+        [found.row.id, date, slot]
+      );
+    } else {
+      await db.query(
+        `INSERT INTO provider_dates (service_id, date, slot, state) VALUES ($1,$2,$3,$4)
+         ON CONFLICT (service_id, date, slot) DO UPDATE SET state = EXCLUDED.state`,
+        [found.row.id, date, slot, state]
+      );
+    }
   }
-  res.json({ ok: true, updated: clean.length, dates: await providerDates(found.row.id, clean.sort()[0], clean.sort().slice(-1)[0]) });
+  const updated = await providerDates(found.row.id, clean.slice().sort()[0], clean.slice().sort().slice(-1)[0]);
+  res.json({ ok: true, updated: clean.length, skipped, dates: updated.dates, days: updated.days });
 }));
 
 /* طلبات الخدمة الواردة */
@@ -666,11 +660,12 @@ router.patch('/api/provider/requests/:id', providerOnly, asyncRoute(async (req, 
          AND (slot = 'full' OR $4 = 'full' OR slot = $4)`,
       [row.service_id, row.date, id, row.slot]
     );
-    if (clash) return fail(res, 409, 'نفس اليوم والفترة عليهم طلب ثاني');
+    if (clash) return fail(res, 409, row.slot === 'full' ? avail.MSG.FULL : avail.MSG.SLOT);
     const out = await db.get(
       `UPDATE service_requests SET status = 'confirmed', updated_at = now() WHERE id = $1 RETURNING *`,
       [id]
     );
+    await avail.lockSlot(db, { datesTable: 'provider_dates', idColumn: 'service_id', id: row.service_id, date: row.date, slot: row.slot });
     const mapped = await db.get(`${REQUEST_SELECT} WHERE r.id = $1`, [out.id]);
     return res.json({ request: requestJson(mapped) });
   }
@@ -792,17 +787,11 @@ router.post('/api/providers/:id/requests', auth.requireAuth, asyncRoute(async (r
   const guests = toInt(body.guests, null);
   const note = String(body.note || '').trim().slice(0, 500) || null;
 
-  const blocked = await db.get(
-    `SELECT state FROM provider_dates WHERE service_id = $1 AND date = $2 AND (slot = $3 OR slot = 'full' OR $3 = 'full') AND state <> 'available' LIMIT 1`,
-    [sid, date, slot]
-  );
-  if (blocked) return fail(res, 409, 'هذا اليوم غير متاح عند مقدم الخدمة، اختر يوماً آخر');
-  const clash = await db.get(
-    `SELECT id FROM service_requests WHERE service_id = $1 AND date = $2 AND status IN ('requested','confirmed')
-       AND (slot = $3 OR slot = 'full' OR $3 = 'full')`,
-    [sid, date, slot]
-  );
-  if (clash) return fail(res, 409, 'نفس اليوم والفترة عليهم طلب قيد المراجعة، اختر يوماً آخر');
+  const busy = await avail.checkAvailability(db, {
+    datesTable: 'provider_dates', idColumn: 'service_id', id: sid,
+    bookingsTable: 'service_requests', bookingIdColumn: 'service_id', date, slot,
+  });
+  if (busy) return fail(res, 409, busy.conflict);
 
   const deposit = Number(svc.deposit_amount || 0);
   const row = await db.get(
