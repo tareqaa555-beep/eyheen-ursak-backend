@@ -1959,6 +1959,165 @@ app.patch('/api/admin/providers/:id', requireAdmin, asyncRoute(async (req, res) 
 }));
 
 
+/* ═══════════════ ملخص الأسبوع لصاحب الصالة ═══════════════
+   النص يُبنى على الخادم (مصدر واحد للحقيقة)، ويُخزَّن في owner_weekly_summary،
+   فالبوابة تعرضه ككرت جاهز للإرسال، ووظيفة الأسبوع تقدر تبعت نفس النص
+   عبر واتساب بزنس API لاحقاً بمجرد ضبط متغيّرات البيئة — بلا أي إعادة كتابة. */
+
+const WEEK_DAYS_AR = ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
+
+function weekStartIso(iso) {
+  const d = new Date(iso + 'T00:00:00Z');
+  d.setUTCDate(d.getUTCDate() - d.getUTCDay()); /* الأحد بداية الأسبوع */
+  return d.toISOString().slice(0, 10);
+}
+
+function arDayDate(iso) {
+  const d = new Date(iso + 'T00:00:00Z');
+  const day = WEEK_DAYS_AR[d.getUTCDay()];
+  return `${day} ${d.getUTCDate()}/${d.getUTCMonth() + 1}`;
+}
+
+function yemenTodayIso() {
+  /* اليمن UTC+3 بلا توقيت صيفي */
+  return new Date(Date.now() + 3 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+async function weeklySummaryFor(hallId, weekStart) {
+  const weekEnd = shiftDate(weekStart, 6);
+  const nextStart = shiftDate(weekStart, 7);
+  const nextEnd = shiftDate(weekStart, 13);
+
+  const hall = await db.get('SELECT id, name, area, owner_id FROM halls WHERE id = $1', [hallId]);
+  if (!hall) return null;
+
+  const cur = await db.get(
+    `SELECT COUNT(*) FILTER (WHERE status <> 'cancelled')::int AS bookings,
+            COUNT(*) FILTER (WHERE status = 'confirmed')::int AS confirmed,
+            COALESCE(SUM(deposit_amount) FILTER (WHERE deposit_state IN ('paid', 'sent')), 0)::int AS deposits,
+            COALESCE(SUM(price) FILTER (WHERE status = 'confirmed'), 0)::int AS revenue
+       FROM bookings
+      WHERE hall_id = $1 AND date BETWEEN $2::date AND $3::date`,
+    [hallId, weekStart, weekEnd]
+  );
+
+  const nextRows = await db.all(
+    `SELECT DISTINCT to_char(date, 'YYYY-MM-DD') AS date
+       FROM bookings
+      WHERE hall_id = $1 AND status IN ('confirmed', 'requested')
+        AND date BETWEEN $2::date AND $3::date
+      ORDER BY date ASC`,
+    [hallId, nextStart, nextEnd]
+  );
+
+  const owner = hall.owner_id
+    ? await db.get('SELECT id, name, phone FROM users WHERE id = $1', [hall.owner_id])
+    : null;
+
+  const nextDays = nextRows.map((r) => arDayDate(r.date));
+  const lines = [
+    `ملخص أسبوع صالة «${hall.name}» (${arDayDate(weekStart)} – ${arDayDate(weekEnd)})`,
+    `• الحجوزات: ${cur.bookings} (مؤكدة ${cur.confirmed})`,
+    `• العرابين المستلمة: ${Number(cur.deposits).toLocaleString('en-US')} ريال`,
+    `• الإيراد المتوقع: ${Number(cur.revenue).toLocaleString('en-US')} ريال`,
+    nextDays.length
+      ? `• أيام محجوزة الأسبوع القادم: ${nextDays.join('، ')}`
+      : '• الأسبوع القادم فاضي — وقت مناسب لعرض خاص',
+    '— مناسباتك',
+  ];
+
+  return {
+    hall_id: hall.id,
+    hall_name: hall.name,
+    owner_id: hall.owner_id || null,
+    owner_phone: owner ? owner.phone : '',
+    week_start: weekStart,
+    week_end: weekEnd,
+    text: lines.join('\n'),
+    stats: {
+      bookings: cur.bookings,
+      confirmed: cur.confirmed,
+      deposits: Number(cur.deposits),
+      revenue: Number(cur.revenue),
+      next_booked_days: nextDays,
+    },
+  };
+}
+
+/* الإرسال: الآن «لوحة» فقط. لما تنضبط متغيّرات واتساب بزنس تنقلب تلقائياً لواتساب. */
+function weeklyDeliveryMode() {
+  return process.env.WHATSAPP_BUSINESS_TOKEN && process.env.WHATSAPP_PHONE_ID ? 'business' : 'panel';
+}
+
+async function deliverWeekly(text, phone) {
+  const mode = weeklyDeliveryMode();
+  if (mode === 'panel') return { mode, sent: false };
+  const digits = String(phone || '').replace(/\D/g, '');
+  const to = digits.startsWith('967') ? digits : `967${digits.replace(/^0/, '')}`;
+  try {
+    const r = await fetch(`https://graph.facebook.com/v20.0/${process.env.WHATSAPP_PHONE_ID}/messages`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${process.env.WHATSAPP_BUSINESS_TOKEN}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ messaging_product: 'whatsapp', to, type: 'text', text: { body: text } }),
+    });
+    return { mode, sent: r.ok, status: r.status };
+  } catch (e) {
+    return { mode, sent: false, error: String((e && e.message) || e).slice(0, 120) };
+  }
+}
+
+async function saveWeeklySummary(summary, mode) {
+  await db.query(
+    `INSERT INTO owner_weekly_summary (hall_id, owner_id, week_start, text, mode, stats)
+     VALUES ($1, $2, $3::date, $4, $5, $6)
+     ON CONFLICT (hall_id, week_start)
+     DO UPDATE SET text = EXCLUDED.text, mode = EXCLUDED.mode, stats = EXCLUDED.stats, updated_at = now()`,
+    [summary.hall_id, summary.owner_id, summary.week_start, summary.text, mode || weeklyDeliveryMode(),
+      JSON.stringify(summary.stats)]
+  );
+}
+
+/* GET /api/owner/weekly?hall_id= — كرت «ملخص الأسبوع» في لوحة صاحب الصالة. */
+app.get('/api/owner/weekly', requireAuth, asyncRoute(async (req, res) => {
+  const hallId = toInt(req.query.hall_id);
+  if (!hallId) return fail(res, 400, 'رقم الصالة مطلوب');
+  const hall = await db.get('SELECT id, owner_id FROM halls WHERE id = $1', [hallId]);
+  if (!hall) return fail(res, 404, 'الصالة غير موجودة');
+  if (hall.owner_id !== req.user.id && req.user.role !== 'admin') return fail(res, 403, 'ما عندك صلاحية على هذه الصالة');
+
+  const weekStart = weekStartIso(yemenTodayIso());
+  const summary = await weeklySummaryFor(hallId, weekStart);
+  if (!summary) return fail(res, 404, 'الصالة غير موجودة');
+  await saveWeeklySummary(summary, 'panel');
+  res.json({ summary, mode: weeklyDeliveryMode() });
+}));
+
+/* POST /api/jobs/weekly-summary — وظيفة الأحد الصباح (X-Job-Token). */
+app.post('/api/jobs/weekly-summary', asyncRoute(async (req, res) => {
+  const weekStart = weekStartIso(isoDate((req.query && req.query.week_start) || (req.body && req.body.week_start)) || yemenTodayIso());
+  const halls = await db.all(
+    `SELECT id FROM halls WHERE status = 'published' AND owner_id IS NOT NULL ORDER BY id`
+  );
+  const results = [];
+  for (const h of halls) {
+    const summary = await weeklySummaryFor(h.id, weekStart);
+    if (!summary) continue;
+    const delivery = await deliverWeekly(summary.text, summary.owner_phone);
+    await saveWeeklySummary(summary, delivery.mode);
+    results.push({
+      hall_id: h.id,
+      owner_id: summary.owner_id,
+      mode: delivery.mode,
+      sent: Boolean(delivery.sent),
+      text: delivery.sent ? undefined : summary.text,
+    });
+  }
+  res.json({ week_start: weekStart, halls: results.length, mode: weeklyDeliveryMode(), results });
+}));
+
 app.use('/api', (_req, res) => fail(res, 404, 'المسار غير موجود'));
 
 /* أي مسار آخر (روابط لوحات قديمة، مجسات، ملفات) يرجع 404 عامة لا تكشف شيئاً. */
