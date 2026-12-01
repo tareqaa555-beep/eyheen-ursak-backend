@@ -1782,8 +1782,7 @@ app.get('/api/admin/summary', requireAdmin, asyncRoute(async (_req, res) => {
   res.json({ summary });
 }));
 
-app.patch('/api/admin/halls/:id', requireAdmin, asyncRoute(async (req, res) => {
-  const id = toInt(req.params.id);
+app.patch('/api/admin/halls/:id', requireAdmin, asyncRoute(async (req, res) => {  const id = toInt(req.params.id);
   const body = req.body || {};
   const sets = [];
   const params = [id];
@@ -1804,6 +1803,15 @@ app.patch('/api/admin/halls/:id', requireAdmin, asyncRoute(async (req, res) => {
   );
   if (!row) return fail(res, 404, 'الصالة غير موجودة');
   res.json({ hall: hallJson(row) });
+}));
+
+/** حذف نهائي لصالة تجريبية أو مكررة — للإدارة فقط؛ الحجوزات والصور المرتبطة تنحذف معها. */
+app.delete('/api/admin/halls/:id', requireAdmin, asyncRoute(async (req, res) => {
+  const id = toInt(req.params.id);
+  if (!id) return fail(res, 400, 'رقم الصالة غير صحيح');
+  const row = await db.get('DELETE FROM halls WHERE id = $1 RETURNING id, name', [id]);
+  if (!row) return fail(res, 404, 'الصالة غير موجودة');
+  res.json({ ok: true, deleted: row.id, name: row.name });
 }));
 
 app.patch('/api/admin/users/:id', requireAdmin, asyncRoute(async (req, res) => {
