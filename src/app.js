@@ -15,6 +15,27 @@ const auth = require('./auth');
 
 const app = express();
 app.set('trust proxy', 1);
+
+/* أنواع المناسبات المعتمدة في «مناسباتك» — ستة أنواع فقط. */
+const OCCASIONS = ['عرس', 'خطوبة', 'تخرج', 'عيد ميلاد', 'مؤتمر', 'معرض'];
+const OCCASION_ALIASES = {
+  'عرس': 'عرس', 'زفاف': 'عرس', 'حفل زفاف': 'عرس', 'زواج': 'عرس', 'wedding': 'عرس',
+  'خطوبة': 'خطوبة', 'engagement': 'خطوبة',
+  'تخرج': 'تخرج', 'graduation': 'تخرج',
+  'عيد ميلاد': 'عيد ميلاد', 'birthday': 'عيد ميلاد',
+  'مؤتمر': 'مؤتمر', 'conference': 'مؤتمر',
+  'معرض': 'معرض', 'exhibition': 'معرض',
+};
+/** يحوّل أي قيمة قديمة (event_type حر النص) إلى نوع معتمد، والافتراضي «عرس». */
+function normalizeOccasion(value, fallback = 'عرس') {
+  const raw = String(value === undefined || value === null ? '' : value).trim();
+  if (!raw) return fallback;
+  if (OCCASIONS.includes(raw)) return raw;
+  const key = raw.toLowerCase();
+  if (OCCASION_ALIASES[key]) return OCCASION_ALIASES[key];
+  if (OCCASION_ALIASES[raw]) return OCCASION_ALIASES[raw];
+  return fallback;
+}
 app.disable('x-powered-by');
 
 /**
@@ -104,6 +125,7 @@ function hallJson(row, photos) {
     status: row.status,
     tag: row.tag,
     type: row.type,
+    occasion: row.occasion || 'عرس',
     rating: Number(row.rating),
     phone: row.phone,
     deposit_amount: Number(row.deposit_amount || 0),
@@ -132,6 +154,7 @@ const BOOKING_SELECT = `
          b.status,
          b.pack,
          b.event_type,
+         b.occasion,
          b.price,
          b.payment_status,
          b.notice,
@@ -169,6 +192,7 @@ function bookingJson(row) {
     status: row.status,
     pack: row.pack,
     event_type: row.event_type,
+    occasion: row.occasion || 'عرس',
     price: row.price,
     payment_status: row.payment_status,
     notice: row.notice,
@@ -401,6 +425,10 @@ app.get('/api/halls', asyncRoute(async (req, res) => {
 
   if (q.city) add('h.city = ?', String(q.city));
   if (q.area) add('h.area = ?', String(q.area));
+  if (q.occasion) {
+    const occ = normalizeOccasion(q.occasion, '');
+    if (occ) add('h.occasion = ?', occ);
+  }
   if (q.q) {
     const like = `%${String(q.q).trim()}%`;
     params.push(like, like);
@@ -604,7 +632,14 @@ function hallPayload(body, { partial = false } = {}) {
     out.status = status;
   }
   if (body.tag !== undefined) out.tag = String(body.tag || '').trim().slice(0, 40) || null;
-  if (body.type !== undefined) out.type = String(body.type || 'أعراس').trim().slice(0, 40);
+  if (body.type !== undefined) out.type = String(body.type || 'مناسبات').trim().slice(0, 40);
+  if (body.occasion !== undefined) {
+    const occ = String(body.occasion || '').trim();
+    if (!OCCASIONS.includes(occ)) {
+      return { error: 'نوع المناسبة لازم يكون واحد من: ' + OCCASIONS.join('، ') };
+    }
+    out.occasion = occ;
+  }
   if (body.phone !== undefined) out.phone = String(body.phone || '').replace(/[^\d+]/g, '') || null;
   if (body.video_url !== undefined) out.video_url = String(body.video_url || '').trim() || null;
   if (body.deposit_amount !== undefined) {
@@ -633,15 +668,15 @@ app.post('/api/halls', auth.requireAuth, auth.requireRole('owner', 'admin'), asy
 
   const row = await db.get(
     `INSERT INTO halls (owner_id, name, city, area, capacity, price_from, cover_url, gallery_json,
-                        description, services_json, status, tag, type, phone, video_url, visible, deposit_amount)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+                        description, services_json, status, tag, type, phone, video_url, visible, deposit_amount, occasion)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
      RETURNING *`,
     [
       ownerId, v.name, v.city, v.area, v.capacity, v.price_from, v.cover_url || null,
       v.gallery_json || '[]', v.description || null, v.services_json || '[]',
-      v.status || 'draft', v.tag || null, v.type || 'أعراس', v.phone || null,
+      v.status || 'draft', v.tag || null, v.type || 'مناسبات', v.phone || null,
       v.video_url || null, v.visible === undefined ? true : v.visible,
-      v.deposit_amount || 0,
+      v.deposit_amount || 0, v.occasion || 'عرس',
     ]
   );
   res.status(201).json({ hall: hallJson(row) });
@@ -759,7 +794,7 @@ const BUSY_SLOT = avail.MSG.SLOT;
 
 /** إنشاء حجز واحد داخل معاملة قائمة. يرجع {row} أو {conflict}. */
 async function placeBooking(client, opts) {
-  const { userId, hall, date, guests, note, pack, eventType, packageId, groupId, pkg } = opts;
+  const { userId, hall, date, guests, note, pack, eventType, occasion, packageId, groupId, pkg } = opts;
   const slot = avail.normalizeSlot(opts.slot);
   const clash = await avail.checkAvailability(client, {
     datesTable: 'hall_dates', idColumn: 'hall_id', id: hall.id,
@@ -775,14 +810,15 @@ async function placeBooking(client, opts) {
   let inserted;
   try {
     inserted = await client.query(
-      `INSERT INTO bookings (hall_id, customer_id, date, slot, guests, note, status, pack, event_type, price,
+      `INSERT INTO bookings (hall_id, customer_id, date, slot, guests, note, status, pack, event_type, occasion, price,
                              payment_status, notice, deposit_state, deposit_amount, package_id, request_group_id)
-       VALUES ($1,$2,$3,$15,$4,$5,'requested',$6,$7,$8,$9,$10,$11,$12,$13,$14)
+       VALUES ($1,$2,$3,$16,$4,$5,'requested',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
        RETURNING id`,
       [
         hall.id, userId, date, guests, String(note || '').trim() || null,
         String(pack || 'الأساسية').trim().slice(0, 40),
-        String(eventType || 'حفل زفاف').trim().slice(0, 40),
+        String(eventType || normalizeOccasion(occasion)).trim().slice(0, 40),
+        normalizeOccasion(occasion),
         price,
         deposit > 0 ? DEPOSIT.due.payment : 'بدون عربون',
         noticeFor('requested', hall.name, deposit),
@@ -827,6 +863,7 @@ function parseBookingBody(body) {
     note: body.note,
     pack: body.pack,
     eventType: body.event_type || body.type,
+    occasion: normalizeOccasion(body.occasion !== undefined ? body.occasion : body.event_type, 'عرس'),
     price: body.price,
     packageId: toInt(body.package_id !== undefined ? body.package_id : body.packageId, 0) || null,
     groupId: String(body.request_group_id || body.group_id || '').trim().slice(0, 40) || null,
@@ -850,7 +887,7 @@ app.post('/api/bookings', auth.requireAuth, asyncRoute(async (req, res) => {
 
   const outcome = await db.tx((client) => placeBooking(client, {
     userId: req.user.id, hall, date: p.date, guests: p.guests, note: p.note, pack: p.pack,
-    eventType: p.eventType, price: p.price, packageId: p.packageId, groupId: p.groupId, pkg: resolved.pkg,
+    eventType: p.eventType, occasion: p.occasion, price: p.price, packageId: p.packageId, groupId: p.groupId, pkg: resolved.pkg,
     slot: p.slot,
   }));
 
@@ -896,7 +933,7 @@ app.post('/api/bookings/multi', auth.requireAuth, asyncRoute(async (req, res) =>
 
     const outcome = await db.tx((client) => placeBooking(client, {
       userId: req.user.id, hall, date, guests, note: p.note, pack: p.pack,
-      eventType: p.eventType, price: p.price, packageId: p.packageId, groupId, pkg, slot: p.slot,
+      eventType: p.eventType, occasion: p.occasion, price: p.price, packageId: p.packageId, groupId, pkg, slot: p.slot,
     }));
 
     if (outcome.conflict) {
@@ -1626,6 +1663,12 @@ app.patch('/api/admin/halls/:id', requireAdmin, asyncRoute(async (req, res) => {
   if (body.visible !== undefined) {
     params.push(Boolean(body.visible));
     sets.push(`visible = $${params.length}`);
+  }
+  if (body.occasion !== undefined) {
+    const occ = String(body.occasion || '').trim();
+    if (!OCCASIONS.includes(occ)) return fail(res, 400, 'نوع المناسبة لازم يكون واحد من: ' + OCCASIONS.join('، '));
+    params.push(occ);
+    sets.push(`occasion = $${params.length}`);
   }
   if (!sets.length) return fail(res, 400, 'ما فيه أي حقل للتحديث');
 
