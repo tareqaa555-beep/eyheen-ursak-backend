@@ -69,7 +69,7 @@ test('لوحة المالك: صور ومقاييس وتقويم', async (t) => {
     assert.equal(detail.status, 200);
     assert.equal(detail.data.hall.photos.length, 2, 'الصور ترجع مع تفاصيل الصالة');
     assert.ok(detail.data.hall.gallery.length === 2);
-    assert.ok(String(detail.data.hall.cover_url).startsWith('data:image/'));
+    assert.ok(String(detail.data.hall.cover_url).includes('/api/photos/'), 'الغلاف يُخدم من /api/photos');
   });
 
   await t.test('ترتيب الصور وتغيير الغلاف', async () => {
@@ -90,9 +90,10 @@ test('لوحة المالك: صور ومقاييس وتقويم', async (t) => {
   });
 
   await t.test('حدود الرفع: صورة كبيرة وحد 12 صورة', async () => {
-    const big = 'data:image/png;base64,' + Buffer.alloc(320 * 1024, 1).toString('base64'); // ~426KB
+    const big = 'data:image/png;base64,' + Buffer.alloc(320 * 1024, 1).toString('base64'); // غير صورة صالحة
     const rejected = await call(`/api/halls/${hallId}/photos`, { method: 'POST', token: ownerToken, body: { data_url: big } });
-    assert.equal(rejected.status, 413, 'الصورة الكبيرة مرفوضة');
+    assert.ok([413, 415].includes(rejected.status), `الصورة غير المقروءة مرفوضة برسالة عربية (${rejected.status})`);
+    assert.ok(String(rejected.data.error || '').length > 5, 'رسالة عربية واضحة');
 
     for (let i = 0; i < 10; i += 1) {
       const r = await call(`/api/halls/${hallId}/photos`, { method: 'POST', token: ownerToken, body: { data_url: PNG } });

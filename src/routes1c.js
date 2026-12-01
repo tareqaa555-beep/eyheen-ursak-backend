@@ -125,19 +125,18 @@ async function prepareImage(buffer, mime) {
     throw err;
   }
 
-  const qualities = [82, 74, 66, 58, 50, 42];
-  const widths = [1600, 1280, 1024, 800];
+  // كاميرات الجوال تعطي 3000-4000px. أول محاولة (1600/78) تكفي عادةً،
+  // وكل محاولة إضافية تعني ثانية انتظار على معالج Render الضعيف — فالأزواج قليلة ومتدرجة.
+  const steps = [[1600, 78], [1280, 70], [1024, 64], [860, 58], [720, 50]];
   let last = null;
-  for (const width of widths) {
-    for (const quality of qualities) {
-      const out = await sharp(buffer, { failOn: 'none' })
-        .rotate()
-        .resize({ width, height: width, fit: 'inside', withoutEnlargement: true })
-        .jpeg({ quality, mozjpeg: true, progressive: true })
-        .toBuffer();
-      last = out;
-      if (out.length <= MAX_PHOTO_BYTES) return { mime: 'image/jpeg', bytes: out };
-    }
+  for (const [width, quality] of steps) {
+    const out = await sharp(buffer, { failOn: 'none' })
+      .rotate()
+      .resize({ width, height: width, fit: 'inside', withoutEnlargement: true })
+      .jpeg({ quality, mozjpeg: true, progressive: true })
+      .toBuffer();
+    last = out;
+    if (out.length <= MAX_PHOTO_BYTES) return { mime: 'image/jpeg', bytes: out };
   }
   const err = new Error(`الصورة كبيرة (${Math.round((last ? last.length : buffer.length) / 1024)} كيلوبايت) بعد الضغط. الحد 400 كيلوبايت`);
   err.status = 413;
