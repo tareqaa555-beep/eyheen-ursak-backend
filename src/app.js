@@ -104,6 +104,8 @@ const BOOKING_SELECT = `
          b.deposit_amount,
          b.deposit_ref,
          b.deposit_at,
+         b.request_group_id,
+         b.package_id,
          b.created_at
     FROM bookings b
     JOIN halls h ON h.id = b.hall_id
@@ -136,6 +138,8 @@ function bookingJson(row) {
     deposit_amount: Number(row.deposit_amount || 0),
     deposit_ref: row.deposit_ref || null,
     deposit_at: row.deposit_at || null,
+    request_group_id: row.request_group_id || null,
+    package_id: row.package_id || null,
     created_at: row.created_at,
   };
 }
@@ -272,6 +276,14 @@ app.get('/api/halls', asyncRoute(async (req, res) => {
   if (q.price) add('h.price_from <= ?', toInt(q.price, 0));
   if (q.minPrice) add('h.price_from >= ?', toInt(q.minPrice, 0));
   if (q.maxPrice) add('h.price_from <= ?', toInt(q.maxPrice, 0));
+
+  if (q.package_id) {
+    add('EXISTS (SELECT 1 FROM packages p WHERE p.hall_id = h.id AND p.id = ? AND p.active = true)', toInt(q.package_id, 0));
+  } else if (String(q.package) === '1' || String(q.has_package) === '1') {
+    const ph = `${params.length + 1}`;
+    params.push(true);
+    where.push(`EXISTS (SELECT 1 FROM packages p WHERE p.hall_id = h.id AND p.active = ${ph})`);
+  }
 
   const date = q.date ? isoDate(q.date) : null;
   if (date) {
@@ -492,69 +504,163 @@ app.post('/api/halls/:id/dates', auth.requireAuth, asyncRoute(async (req, res) =
 
 const BUSY = 'هذا اليوم محجوز أو عليه طلب قيد المراجعة، اختر يوماً آخر';
 
+/** إنشاء حجز واحد داخل معاملة قائمة. يرجع {row} أو {conflict}. */
+async function placeBooking(client, opts) {
+  const { userId, hall, date, guests, note, pack, eventType, packageId, groupId, pkg } = opts;
+
+  const blocked = await client.query(
+    `SELECT state FROM hall_dates WHERE hall_id = $1 AND date = $2 AND state IN ('booked','hold')`,
+    [hall.id, date]
+  );
+  if (blocked.rows.length) return { conflict: BUSY };
+
+  const active = await client.query(
+    `SELECT 1 FROM bookings WHERE hall_id = $1 AND date = $2 AND status IN ('requested','confirmed')`,
+    [hall.id, date]
+  );
+  if (active.rows.length) return { conflict: BUSY };
+
+  const deposit = pkg && pkg.deposit_amount !== null && pkg.deposit_amount !== undefined
+    ? Number(pkg.deposit_amount)
+    : Number(hall.deposit_amount || 0);
+  const price = pkg ? Number(pkg.total_price) : toInt(opts.price, hall.price_from);
+
+  let inserted;
+  try {
+    inserted = await client.query(
+      `INSERT INTO bookings (hall_id, customer_id, date, guests, note, status, pack, event_type, price,
+                             payment_status, notice, deposit_state, deposit_amount, package_id, request_group_id)
+       VALUES ($1,$2,$3,$4,$5,'requested',$6,$7,$8,$9,$10,$11,$12,$13,$14)
+       RETURNING id`,
+      [
+        hall.id, userId, date, guests, String(note || '').trim() || null,
+        String(pack || 'الأساسية').trim().slice(0, 40),
+        String(eventType || 'حفل زفاف').trim().slice(0, 40),
+        price,
+        deposit > 0 ? DEPOSIT.due.payment : 'بدون عربون',
+        noticeFor('requested', hall.name, deposit),
+        deposit > 0 ? 'due' : 'none',
+        deposit,
+        packageId || null,
+        groupId || null,
+      ]
+    );
+  } catch (err) {
+    if (err && err.code === '23505') return { conflict: BUSY };
+    throw err;
+  }
+
+  await client.query(
+    `INSERT INTO hall_dates (hall_id, date, state) VALUES ($1,$2,'hold')
+     ON CONFLICT (hall_id, date) DO UPDATE SET state = 'hold' WHERE hall_dates.state <> 'booked'`,
+    [hall.id, date]
+  );
+
+  const row = await client.query(`${BOOKING_SELECT} WHERE b.id = $1`, [inserted.rows[0].id]);
+  return { row: row.rows[0] };
+}
+
+async function resolvePackage(packageId, hallId) {
+  if (!packageId) return { pkg: null };
+  const pkg = await db.get(
+    'SELECT id, hall_id, total_price, deposit_amount FROM packages WHERE id = $1 AND active = true',
+    [packageId]
+  );
+  if (!pkg) return { error: 'الباقة غير موجودة أو موقوفة', status: 404 };
+  if (Number(pkg.hall_id) !== Number(hallId)) return { error: 'هذه الباقة ما تخص الصالة المطلوبة', status: 409 };
+  return { pkg };
+}
+
+function parseBookingBody(body) {
+  return {
+    hallId: toInt(body.hall_id !== undefined ? body.hall_id : body.hallId),
+    date: isoDate(body.date),
+    guests: toInt(body.guests, null),
+    note: body.note,
+    pack: body.pack,
+    eventType: body.event_type || body.type,
+    price: body.price,
+    packageId: toInt(body.package_id !== undefined ? body.package_id : body.packageId, 0) || null,
+    groupId: String(body.request_group_id || body.group_id || '').trim().slice(0, 40) || null,
+  };
+}
+
 app.post('/api/bookings', auth.requireAuth, asyncRoute(async (req, res) => {
   const body = req.body || {};
-  const hallId = toInt(body.hall_id !== undefined ? body.hall_id : body.hallId);
-  const date = isoDate(body.date);
-  const guests = toInt(body.guests, null);
-  if (!hallId) return fail(res, 400, 'حدد الصالة المطلوبة');
-  if (!date) return fail(res, 400, 'اختر تاريخ المناسبة بصيغة سنة-شهر-يوم');
+  const p = parseBookingBody(body);
+  if (!p.hallId) return fail(res, 400, 'حدد الصالة المطلوبة');
+  if (!p.date) return fail(res, 400, 'اختر تاريخ المناسبة بصيغة سنة-شهر-يوم');
 
-  const hall = await db.get('SELECT id, name, status, price_from, phone, deposit_amount FROM halls WHERE id = $1', [hallId]);
+  const hall = await db.get('SELECT id, name, status, price_from, phone, deposit_amount FROM halls WHERE id = $1', [p.hallId]);
   if (!hall) return fail(res, 404, 'الصالة غير موجودة');
   if (hall.status !== 'published') return fail(res, 409, 'هذه الصالة غير منشورة للحجز حالياً');
-  if (guests !== null && (guests < 1 || guests > 5000)) return fail(res, 400, 'عدد الحضور غير منطقي');
+  if (p.guests !== null && (p.guests < 1 || p.guests > 5000)) return fail(res, 400, 'عدد الحضور غير منطقي');
 
-  const outcome = await db.tx(async (client) => {
-    const blocked = await client.query(
-      `SELECT state FROM hall_dates WHERE hall_id = $1 AND date = $2 AND state IN ('booked','hold')`,
-      [hallId, date]
-    );
-    if (blocked.rows.length) return { conflict: BUSY };
+  const resolved = await resolvePackage(p.packageId, hall.id);
+  if (resolved.error) return fail(res, resolved.status, resolved.error);
 
-    const active = await client.query(
-      `SELECT 1 FROM bookings WHERE hall_id = $1 AND date = $2 AND status IN ('requested','confirmed')`,
-      [hallId, date]
-    );
-    if (active.rows.length) return { conflict: BUSY };
-
-    let inserted;
-    const deposit = Number(hall.deposit_amount || 0);
-    const depositState = deposit > 0 ? 'due' : 'none';
-    try {
-      inserted = await client.query(
-        `INSERT INTO bookings (hall_id, customer_id, date, guests, note, status, pack, event_type, price,
-                               payment_status, notice, deposit_state, deposit_amount)
-         VALUES ($1,$2,$3,$4,$5,'requested',$6,$7,$8,$9,$10,$11,$12)
-         RETURNING id`,
-        [
-          hallId, req.user.id, date, guests, String(body.note || '').trim() || null,
-          String(body.pack || 'الأساسية').trim().slice(0, 40),
-          String(body.event_type || body.type || 'حفل زفاف').trim().slice(0, 40),
-          toInt(body.price, hall.price_from),
-          deposit > 0 ? DEPOSIT.due.payment : 'بدون عربون',
-          noticeFor('requested', hall.name, deposit),
-          depositState,
-          deposit,
-        ]
-      );
-    } catch (err) {
-      if (err && err.code === '23505') return { conflict: BUSY };
-      throw err;
-    }
-
-    await client.query(
-      `INSERT INTO hall_dates (hall_id, date, state) VALUES ($1,$2,'hold')
-       ON CONFLICT (hall_id, date) DO UPDATE SET state = 'hold' WHERE hall_dates.state <> 'booked'`,
-      [hallId, date]
-    );
-
-    const row = await client.query(`${BOOKING_SELECT} WHERE b.id = $1`, [inserted.rows[0].id]);
-    return { row: row.rows[0] };
-  });
+  const outcome = await db.tx((client) => placeBooking(client, {
+    userId: req.user.id, hall, date: p.date, guests: p.guests, note: p.note, pack: p.pack,
+    eventType: p.eventType, price: p.price, packageId: p.packageId, groupId: p.groupId, pkg: resolved.pkg,
+  }));
 
   if (outcome.conflict) return fail(res, 409, outcome.conflict);
   res.status(201).json({ booking: bookingJson(outcome.row) });
+}));
+
+/** طلب واحد على عدة صالات (حتى 3) في نفس التاريخ: أول تأكيد يفوز. */
+app.post('/api/bookings/multi', auth.requireAuth, asyncRoute(async (req, res) => {
+  const body = req.body || {};
+  const raw = Array.isArray(body.hall_ids) ? body.hall_ids : (Array.isArray(body.halls) ? body.halls : []);
+  const hallIds = [...new Set(raw.map((x) => toInt(x)).filter(Boolean))];
+  const p = parseBookingBody(body);
+  const date = p.date;
+  const guests = p.guests;
+
+  if (!hallIds.length) return fail(res, 400, 'اختر الصالات المطلوبة');
+  if (hallIds.length > 3) return fail(res, 400, 'أقصى شيء ثلاث صالات في الطلب الواحد');
+  if (!date) return fail(res, 400, 'اختر تاريخ المناسبة');
+  if (guests !== null && (guests < 1 || guests > 5000)) return fail(res, 400, 'عدد الحضور غير منطقي');
+
+  const groupId = p.groupId || ('grp_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
+  const created = [];
+  const skipped = [];
+
+  for (const hallId of hallIds) {
+    const hall = await db.get('SELECT id, name, status, price_from, phone, deposit_amount FROM halls WHERE id = $1', [hallId]);
+    if (!hall) { skipped.push({ hall_id: hallId, reason: 'الصالة غير موجودة' }); continue; }
+    if (hall.status !== 'published') {
+      skipped.push({ hall_id: hallId, hall_name: hall.name, reason: 'هذه الصالة غير متاحة للحجز حالياً' });
+      continue;
+    }
+
+    let pkg = null;
+    if (p.packageId) {
+      const resolved = await resolvePackage(p.packageId, hall.id);
+      if (resolved.error) {
+        skipped.push({ hall_id: hallId, hall_name: hall.name, reason: resolved.error });
+        continue;
+      }
+      pkg = resolved.pkg;
+    }
+
+    const outcome = await db.tx((client) => placeBooking(client, {
+      userId: req.user.id, hall, date, guests, note: p.note, pack: p.pack,
+      eventType: p.eventType, price: p.price, packageId: p.packageId, groupId, pkg,
+    }));
+
+    if (outcome.conflict) {
+      skipped.push({ hall_id: hallId, hall_name: hall.name, reason: outcome.conflict });
+    } else {
+      created.push(bookingJson(outcome.row));
+    }
+  }
+
+  if (!created.length) {
+    return fail(res, 409, 'التاريخ محجوز في الصالات المختارة كلها، جرّب تاريخ ثاني أو صالة ثانية');
+  }
+
+  res.status(201).json({ group_id: groupId, date, created, skipped, count: created.length });
 }));
 
 app.get('/api/bookings/mine', auth.requireAuth, asyncRoute(async (req, res) => {
@@ -628,6 +734,25 @@ app.patch('/api/bookings/:id', auth.requireAuth, asyncRoute(async (req, res) => 
          ON CONFLICT (hall_id, date) DO UPDATE SET state = 'booked'`,
         [booking.hall_id, booking.date]
       );
+
+      // طلب متعدد الصالات: أول تأكيد يفوز ويلغي طلبات المجموعة الباقية.
+      if (booking.request_group_id) {
+        const siblings = await client.query(
+          `UPDATE bookings
+              SET status = 'cancelled',
+                  notice = 'تم حجز هذا التاريخ في صالة أخرى من نفس طلبك، فانلغى الطلب هنا.',
+                  updated_at = now()
+            WHERE request_group_id = $1 AND id <> $2 AND status = 'requested'
+            RETURNING id, hall_id, to_char(date, 'YYYY-MM-DD') AS date`,
+          [booking.request_group_id, booking.id]
+        );
+        for (const s of siblings.rows) {
+          await client.query(
+            `DELETE FROM hall_dates WHERE hall_id = $1 AND date = $2::date AND state = 'hold'`,
+            [s.hall_id, s.date]
+          );
+        }
+      }
     } else if (wanted === 'rejected' || wanted === 'cancelled') {
       await client.query(
         `DELETE FROM hall_dates WHERE hall_id = $1 AND date = $2 AND state = 'hold'`,
@@ -723,6 +848,315 @@ app.post('/api/bookings/:id/deposit', auth.requireAuth, asyncRoute(async (req, r
   });
 
   res.json({ booking: bookingJson(rows), deposit_state: action });
+}));
+
+/* ─────────────────────────── الباقات ─────────────────────────── */
+
+function packageJson(row, items) {
+  const list = (items || []).map((i) => ({
+    id: i.id,
+    kind: i.kind,
+    title: i.title,
+    price: Number(i.price || 0),
+    included: i.included,
+  }));
+  return {
+    id: row.id,
+    hall_id: row.hall_id,
+    hall_name: row.hall_name || null,
+    city: row.city || null,
+    area: row.area || null,
+    name: row.name,
+    description: row.description || '',
+    total_price: Number(row.total_price || 0),
+    deposit_amount: row.deposit_amount === null || row.deposit_amount === undefined ? null : Number(row.deposit_amount),
+    active: row.active,
+    items: list,
+    items_total: list.reduce((sum, i) => sum + (i.included ? i.price : 0), 0),
+    created_at: row.created_at,
+  };
+}
+
+const PACKAGE_KINDS = ['كوشة', 'ضيافة', 'تصوير', 'فرقة', 'أخرى'];
+
+async function packagesWithItems(rows) {
+  if (!rows.length) return [];
+  const ids = rows.map((r) => r.id);
+  const items = await db.all(
+    'SELECT * FROM package_items WHERE package_id = ANY($1::int[]) ORDER BY id ASC',
+    [ids]
+  );
+  const byPackage = new Map();
+  for (const item of items) {
+    if (!byPackage.has(item.package_id)) byPackage.set(item.package_id, []);
+    byPackage.get(item.package_id).push(item);
+  }
+  return rows.map((row) => packageJson(row, byPackage.get(row.id) || []));
+}
+
+function parsePackageBody(body) {
+  const out = {};
+  if (body.name !== undefined) {
+    const name = String(body.name || '').trim();
+    if (name.length < 2) return { error: 'اسم الباقة مطلوب' };
+    out.name = name.slice(0, 60);
+  }
+  if (body.description !== undefined) out.description = String(body.description || '').trim().slice(0, 600) || null;
+  if (body.total_price !== undefined) {
+    const total = toInt(body.total_price, 0);
+    if (total < 0) return { error: 'سعر الباقة غير منطقي' };
+    out.total_price = total;
+  }
+  if (body.deposit_amount !== undefined) {
+    if (body.deposit_amount === null || body.deposit_amount === '') out.deposit_amount = null;
+    else {
+      const dep = toInt(body.deposit_amount, 0);
+      if (dep < 0) return { error: 'عربون الباقة غير منطقي' };
+      out.deposit_amount = dep;
+    }
+  }
+  if (body.active !== undefined) out.active = Boolean(body.active);
+  if (body.items !== undefined) {
+    const raw = Array.isArray(body.items) ? body.items : [];
+    if (raw.length > 20) return { error: 'أقصى شيء 20 بند في الباقة' };
+    const items = [];
+    for (const item of raw) {
+      const title = String((item && item.title) || '').trim();
+      if (!title) continue;
+      const kind = PACKAGE_KINDS.includes(String(item.kind)) ? String(item.kind) : 'أخرى';
+      items.push({
+        kind,
+        title: title.slice(0, 80),
+        price: Math.max(0, toInt(item.price, 0)),
+        included: item.included === undefined ? true : Boolean(item.included),
+      });
+    }
+    out.__items = items;
+  }
+  return { value: out };
+}
+
+app.get('/api/packages', asyncRoute(async (req, res) => {
+  const q = req.query || {};
+  const where = [];
+  const params = [];
+  const add = (sql, value) => { params.push(value); where.push(sql.replace('?', `${params.length}`)); };
+
+  if (String(q.mine) === '1') {
+    if (!req.user) return fail(res, 401, 'سجّل دخولك أول عشان تشوف باقاتك');
+    add('h.owner_id = ?', req.user.id);
+  } else {
+    where.push('p.active = true');
+  }
+  if (q.city) add('h.city = ?', String(q.city));
+  if (q.area) add('h.area = ?', String(q.area));
+  if (q.hall_id) add('p.hall_id = ?', toInt(q.hall_id));
+
+  const rows = await db.all(
+    `SELECT p.*, h.name AS hall_name, h.city, h.area
+       FROM packages p JOIN halls h ON h.id = p.hall_id
+      WHERE ${where.length ? where.join(' AND ') : 'true'}
+      ORDER BY p.id DESC`,
+    params
+  );
+  const packages = await packagesWithItems(rows);
+  res.json({ packages, count: packages.length });
+}));
+
+app.post('/api/packages', auth.requireAuth, asyncRoute(async (req, res) => {
+  const body = req.body || {};
+  const hallId = toInt(body.hall_id !== undefined ? body.hall_id : body.hallId);
+  if (!hallId) return fail(res, 400, 'حدد الصالة');
+
+  const hall = await db.get('SELECT id, owner_id FROM halls WHERE id = $1', [hallId]);
+  if (!hall) return fail(res, 404, 'الصالة غير موجودة');
+  if (hall.owner_id !== req.user.id && req.user.role !== 'admin') {
+    return fail(res, 403, 'ما عندك صلاحية تضيف باقة لهذه الصالة');
+  }
+
+  const parsed = parsePackageBody(body);
+  if (parsed.error) return fail(res, 400, parsed.error);
+  const v = parsed.value;
+  if (!v.name) return fail(res, 400, 'اسم الباقة مطلوب');
+
+  const items = v.__items || [];
+  const total = v.total_price !== undefined ? v.total_price : items.reduce((s, i) => s + (i.included ? i.price : 0), 0);
+
+  const row = await db.tx(async (client) => {
+    const inserted = await client.query(
+      `INSERT INTO packages (hall_id, name, description, total_price, deposit_amount, active)
+       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+      [hallId, v.name, v.description || null, total, v.deposit_amount === undefined ? null : v.deposit_amount,
+        v.active === undefined ? true : v.active]
+    );
+    for (const item of items) {
+      await client.query(
+        'INSERT INTO package_items (package_id, kind, title, price, included) VALUES ($1,$2,$3,$4,$5)',
+        [inserted.rows[0].id, item.kind, item.title, item.price, item.included]
+      );
+    }
+    return inserted.rows[0];
+  });
+
+  res.status(201).json({ package: packageJson(row, await db.all('SELECT * FROM package_items WHERE package_id = $1', [row.id])) });
+}));
+
+app.patch('/api/packages/:id', auth.requireAuth, asyncRoute(async (req, res) => {
+  const id = toInt(req.params.id);
+  const pkg = await db.get(
+    'SELECT p.*, h.owner_id FROM packages p JOIN halls h ON h.id = p.hall_id WHERE p.id = $1',
+    [id]
+  );
+  if (!pkg) return fail(res, 404, 'الباقة غير موجودة');
+  if (pkg.owner_id !== req.user.id && req.user.role !== 'admin') {
+    return fail(res, 403, 'ما عندك صلاحية تعديل هذه الباقة');
+  }
+
+  const parsed = parsePackageBody(req.body || {});
+  if (parsed.error) return fail(res, 400, parsed.error);
+  const v = parsed.value;
+  const items = v.__items;
+  delete v.__items;
+
+  const keys = Object.keys(v);
+  if (!keys.length && items === undefined) return fail(res, 400, 'ما فيه أي حقل للتحديث');
+
+  const row = await db.tx(async (client) => {
+    let updated = pkg;
+    if (keys.length) {
+      const sets = keys.map((k, i) => `${k} = ${i + 2}`).join(', ');
+      const res2 = await client.query(
+        `UPDATE packages SET ${sets} WHERE id = $1 RETURNING *`,
+        [id, ...keys.map((k) => v[k])]
+      );
+      updated = res2.rows[0];
+    }
+    if (items !== undefined) {
+      await client.query('DELETE FROM package_items WHERE package_id = $1', [id]);
+      for (const item of items) {
+        await client.query(
+          'INSERT INTO package_items (package_id, kind, title, price, included) VALUES ($1,$2,$3,$4,$5)',
+          [id, item.kind, item.title, item.price, item.included]
+        );
+      }
+    }
+    return updated;
+  });
+
+  res.json({ package: packageJson(row, await db.all('SELECT * FROM package_items WHERE package_id = $1', [id])) });
+}));
+
+app.delete('/api/packages/:id', auth.requireAuth, asyncRoute(async (req, res) => {
+  const id = toInt(req.params.id);
+  const pkg = await db.get(
+    'SELECT p.*, h.owner_id FROM packages p JOIN halls h ON h.id = p.hall_id WHERE p.id = $1',
+    [id]
+  );
+  if (!pkg) return fail(res, 404, 'الباقة غير موجودة');
+  if (pkg.owner_id !== req.user.id && req.user.role !== 'admin') {
+    return fail(res, 403, 'ما عندك صلاحية حذف هذه الباقة');
+  }
+  await db.query('UPDATE packages SET active = false WHERE id = $1', [id]);
+  res.json({ ok: true, id, active: false });
+}));
+
+/* ─────────────────────────── التذكيرات ─────────────────────────── */
+
+function waLinkFor(phone, message) {
+  const digits = String(phone || '').replace(/\D/g, '');
+  if (!digits) return null;
+  const intl = digits.startsWith('967') ? digits : (digits.charAt(0) === '0' ? '967' + digits.slice(1) : '967' + digits);
+  return `https://wa.me/${intl}?text=${encodeURIComponent(message)}`;
+}
+
+function shiftDate(iso, days) {
+  const d = new Date(iso + 'T00:00:00Z');
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * POST /api/jobs/reminders
+ * محمي بـ X-Job-Token = JOB_TOKEN أو بجلسة أدمن.
+ * يولّد تذكيرات قبل 7 أيام ويوم للحجوزات المؤكدة، وصف واحد لكل (نوع، حجز، دور)
+ * فتكرار التشغيل في نفس اليوم ما يرسل مرتين.
+ */
+app.post('/api/jobs/reminders', asyncRoute(async (req, res) => {
+  const expected = process.env.JOB_TOKEN || '';
+  const given = String(req.get('x-job-token') || (req.query && req.query.token) || '');
+  const isAdmin = req.user && req.user.role === 'admin';
+  if (!isAdmin && !(expected && given && given === expected)) {
+    return fail(res, 401, 'هذا المسار محمي بمفتاح المهام أو جلسة أدمن');
+  }
+
+  const today = isoDate((req.query && req.query.today) || req.body && req.body.today) || new Date().toISOString().slice(0, 10);
+  const windows = [
+    { kind: 'reminder_7d', days: 7 },
+    { kind: 'reminder_1d', days: 1 },
+  ];
+
+  let created = 0;
+  let skipped = 0;
+  const items = [];
+
+  for (const win of windows) {
+    const date = shiftDate(today, win.days);
+    const rows = await db.all(
+      `SELECT b.id,
+              to_char(b.date, 'YYYY-MM-DD') AS date,
+              b.guests,
+              h.name AS hall_name,
+              h.area AS hall_area,
+              u.name AS customer_name,
+              u.phone AS customer_phone,
+              o.id AS owner_id,
+              o.name AS owner_name,
+              o.phone AS owner_phone
+         FROM bookings b
+         JOIN halls h ON h.id = b.hall_id
+         JOIN users u ON u.id = b.customer_id
+         JOIN users o ON o.id = h.owner_id
+        WHERE b.status = 'confirmed' AND b.date = $1::date`,
+      [date]
+    );
+
+    for (const row of rows) {
+      const when = win.days === 1 ? 'بكرة' : `بعد ${win.days} أيام`;
+      const messages = [
+        {
+          role: 'customer',
+          userId: null,
+          phone: row.customer_phone,
+          message: `تذكير ${row.customer_name || ''}: موعدك في ${row.hall_name} ${when} (${row.date}). خلّص تجهيزاتك وبالتوفيق.`,
+        },
+        {
+          role: 'owner',
+          userId: row.owner_id,
+          phone: row.owner_phone,
+          message: `تذكير: عندك حجز مؤكد في ${row.hall_name} ${when} (${row.date}) للعميل ${row.customer_name} (${row.guests || '—'} شخص).`,
+        },
+      ];
+
+      for (const m of messages) {
+        const link = waLinkFor(m.phone, m.message);
+        const inserted = await db.get(
+          `INSERT INTO notifications (booking_id, user_id, kind, role, phone, message, wa_link)
+           VALUES ($1,$2,$3,$4,$5,$6,$7)
+           ON CONFLICT ON CONSTRAINT notifications_unique DO NOTHING
+           RETURNING id`,
+          [row.id, m.userId, win.kind, m.role, m.phone, m.message, link]
+        );
+        if (inserted) {
+          created += 1;
+          items.push({ booking_id: row.id, kind: win.kind, role: m.role, phone: m.phone, message: m.message, wa_link: link });
+        } else {
+          skipped += 1;
+        }
+      }
+    }
+  }
+
+  res.json({ ok: true, today, created, skipped, items });
 }));
 
 /* ─────────────────────────── التقييمات ─────────────────────────── */
