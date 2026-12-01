@@ -1692,7 +1692,9 @@ app.patch('/api/admin/halls/:id', requireAdmin, asyncRoute(async (req, res) => {
   /* رقم جديد: نتحقق إنه يمني، ونمسح علامة «رقم محجوز» تلقائياً لو صار رقم حقيقي. */
   if (body.phone !== undefined) {
     const raw = String(body.phone || '').trim();
-    const digits = raw ? adminPhone(raw) : '';
+    const clean = raw.replace(/\D/g, '');
+    /* رقم دخول محجوز (77709xxxxx) يُقبل كما هو؛ أي رقم آخر لازم يمني 9 أرقام. */
+    const digits = raw ? (isReservedPhone(clean) ? clean : adminPhone(raw)) : '';
     if (raw && !digits) return fail(res, 400, 'رقم جوال الصالة لازم يكون يمني: 9 أرقام تبدأ بـ7 (مثال 777123456)');
     params.push(digits || null);
     sets.push(`phone = $${params.length}`);
@@ -1817,7 +1819,8 @@ app.post('/api/admin/halls', requireAdmin, asyncRoute(async (req, res) => {
 
   let phone = null;
   if (v.phone) {
-    phone = adminPhone(v.phone);
+    const clean = String(v.phone).replace(/\D/g, '');
+    phone = isReservedPhone(clean) ? clean : adminPhone(v.phone);
     if (!phone) return fail(res, 400, 'رقم جوال الصالة لازم يكون يمني: 9 أرقام تبدأ بـ7 (مثال 777123456)');
   }
 
