@@ -1,0 +1,748 @@
+'use strict';
+/**
+ * تطبيق ايحين عرسك؟ — واجهة REST.
+ *
+ * المصادقة: رقم هاتف + رمز سري (4-6 أرقام) → bcrypt + JWT (7 أيام).
+ * الصلاحيات: customer (يحجز ويقيّم) | owner (يدير صالاته وحجوزاتها) | admin (الكل).
+ */
+const express = require('express');
+const cors = require('cors');
+const rateLimit = require('express-rate-limit');
+
+const db = require('./db');
+const auth = require('./auth');
+
+const app = express();
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+
+app.use(cors({ origin: '*', methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'] }));
+app.use(express.json({ limit: '256kb' }));
+
+/* ─────────────────────────── أدوات مساعدة ─────────────────────────── */
+
+const asyncRoute = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+const fail = (res, status, error) => res.status(status).json({ error });
+
+function parseJson(value, fallback) {
+  if (Array.isArray(value)) return value;
+  if (!value) return fallback;
+  try {
+    const out = JSON.parse(value);
+    return Array.isArray(out) ? out : fallback;
+  } catch (_) {
+    return fallback;
+  }
+}
+
+function toInt(value, fallback = null) {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.trunc(n) : fallback;
+}
+
+/** تاريخ بصيغة YYYY-MM-DD فقط، بلا منطقة زمنية. */
+function isoDate(value) {
+  const s = String(value || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+  const d = new Date(s + 'T00:00:00Z');
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toISOString().slice(0, 10) === s ? s : null;
+}
+
+function hallJson(row) {
+  if (!row) return null;
+  const services = parseJson(row.services_json, []);
+  return {
+    id: row.id,
+    owner_id: row.owner_id,
+    owner_name: row.owner_name || null,
+    name: row.name,
+    city: row.city,
+    area: row.area,
+    capacity: row.capacity,
+    price_from: row.price_from,
+    cover_url: row.cover_url,
+    gallery: parseJson(row.gallery_json, []),
+    description: row.description,
+    services,
+    features: services,
+    status: row.status,
+    tag: row.tag,
+    type: row.type,
+    rating: Number(row.rating),
+    phone: row.phone,
+    video_url: row.video_url,
+    visible: row.visible,
+    reviews_count: row.reviews_count === undefined ? undefined : Number(row.reviews_count),
+    created_at: row.created_at,
+  };
+}
+
+const BOOKING_SELECT = `
+  SELECT b.id,
+         b.hall_id,
+         h.name  AS hall_name,
+         h.area  AS hall_area,
+         h.city  AS hall_city,
+         h.cover_url AS hall_cover,
+         b.customer_id,
+         u.name  AS customer_name,
+         u.phone AS customer_phone,
+         to_char(b.date, 'YYYY-MM-DD') AS date,
+         b.guests,
+         b.note,
+         b.status,
+         b.pack,
+         b.event_type,
+         b.price,
+         b.payment_status,
+         b.notice,
+         b.created_at
+    FROM bookings b
+    JOIN halls h ON h.id = b.hall_id
+    JOIN users u ON u.id = b.customer_id`;
+
+function bookingJson(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    hall_id: row.hall_id,
+    hall_name: row.hall_name,
+    hall_area: row.hall_area,
+    hall_city: row.hall_city,
+    hall_cover: row.hall_cover,
+    customer_id: row.customer_id,
+    customer_name: row.customer_name,
+    customer_phone: row.customer_phone,
+    date: row.date,
+    guests: row.guests,
+    note: row.note,
+    status: row.status,
+    pack: row.pack,
+    event_type: row.event_type,
+    price: row.price,
+    payment_status: row.payment_status,
+    notice: row.notice,
+    created_at: row.created_at,
+  };
+}
+
+/** نص الحالة الظاهر للعميل (لهجة يمنية، بلا تواريخ هجرية). */
+function noticeFor(status, hallName) {
+  if (status === 'confirmed') return `تم تأكيد حجزك في ${hallName}. باقي تدفع 50% عربون لتثبيت الموعد.`;
+  if (status === 'rejected') return 'نعتذر، الصالة ما وافقت على هذا الطلب. جرّب تاريخ ثاني أو صالة ثانية.';
+  if (status === 'cancelled') return 'تم إلغاء الطلب، والموعد رجع متاح من جديد.';
+  return 'وصل طلبك للصالة، وبنبلغك هنا أول ما يتم التأكيد.';
+}
+
+/* ─────────────────────────── الحدود والحيوية ─────────────────────────── */
+
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: Number(process.env.LOGIN_RATE_LIMIT || 8),
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  keyGenerator: (req) => `${req.ip}:${auth.normalizePhone((req.body && req.body.phone) || '')}`,
+  message: { error: 'محاولات كثيرة. انتظر ربع ساعة وجرّب من جديد' },
+});
+
+const registerLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  limit: Number(process.env.REGISTER_RATE_LIMIT || 10),
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'طلبات تسجيل كثيرة من هذا الجهاز. جرّب بعد ساعة' },
+});
+
+const globalLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: Number(process.env.API_RATE_LIMIT || 900),
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'الطلبات كثيرة على الخادم. جرّب بعد شوي' },
+});
+
+app.use('/api', globalLimiter, auth.authOptional);
+
+app.get('/api/health', asyncRoute(async (_req, res) => {
+  const ok = await db.ping();
+  res.json({ ok, service: 'eyheen-ursak-backend', time: new Date().toISOString() });
+}));
+
+/* ─────────────────────────── المصادقة ─────────────────────────── */
+
+app.post('/api/auth/register', registerLimiter, asyncRoute(async (req, res) => {
+  const body = req.body || {};
+  const phone = auth.normalizePhone(body.phone);
+  const name = String(body.name || '').trim();
+  const pin = String(body.pin || '').trim();
+  const wantedRole = String(body.role || 'customer').trim();
+
+  if (!auth.isValidPhone(phone)) return fail(res, 400, 'رقم الهاتف غير صحيح، اكتبه كامل بـ 7 أو 9 أرقام');
+  if (name.length < 2) return fail(res, 400, 'اكتب اسمك كامل');
+  if (!auth.isValidPin(pin)) return fail(res, 400, 'الرمز السري لازم من 4 إلى 6 أرقام');
+  if (!['customer', 'owner'].includes(wantedRole)) return fail(res, 400, 'نوع الحساب غير صحيح');
+
+  const existing = await db.get('SELECT id FROM users WHERE phone = $1', [phone]);
+  if (existing) return fail(res, 409, 'هذا الرقم مسجّل من قبل، جرّب تسجيل الدخول');
+
+  const pinHash = await auth.hashPin(pin);
+  const user = await db.get(
+    `INSERT INTO users (phone, name, pin_hash, role) VALUES ($1, $2, $3, $4)
+     RETURNING id, phone, name, role, created_at`,
+    [phone, name, pinHash, wantedRole]
+  );
+
+  res.status(201).json({ token: auth.signToken(user), user: auth.publicUser(user) });
+}));
+
+app.post('/api/auth/login', loginLimiter, asyncRoute(async (req, res) => {
+  const body = req.body || {};
+  const phone = auth.normalizePhone(body.phone);
+  const pin = String(body.pin || '').trim();
+
+  if (!auth.isValidPhone(phone) || !pin) return fail(res, 400, 'اكتب رقم الهاتف والرمز السري');
+
+  const user = await db.get('SELECT * FROM users WHERE phone = $1', [phone]);
+  const ok = user ? await auth.verifyPin(pin, user.pin_hash) : false;
+  if (!ok) return fail(res, 401, 'الرقم أو الرمز السري غير صحيح');
+
+  res.json({ token: auth.signToken(user), user: auth.publicUser(user) });
+}));
+
+app.get('/api/auth/me', auth.requireAuth, (req, res) => {
+  res.json({ user: auth.publicUser(req.user) });
+});
+
+/* ─────────────────────────── الصالات ─────────────────────────── */
+
+const HALL_COLUMNS = `h.*, u.name AS owner_name,
+  (SELECT COUNT(*) FROM ratings r WHERE r.hall_id = h.id) AS reviews_count`;
+
+app.get('/api/halls', asyncRoute(async (req, res) => {
+  const q = req.query || {};
+  const where = [];
+  const params = [];
+  const add = (sql, value) => { params.push(value); where.push(sql.replace('?', `$${params.length}`)); };
+
+  if (String(q.mine) === '1') {
+    if (!req.user) return fail(res, 401, 'سجّل دخولك أول عشان تكمل');
+    add('h.owner_id = ?', req.user.id);
+    if (q.status && ['draft', 'published'].includes(String(q.status))) add('h.status = ?', String(q.status));
+  } else {
+    where.push("h.status = 'published' AND h.visible = true");
+  }
+
+  if (q.city) add('h.city = ?', String(q.city));
+  if (q.area) add('h.area = ?', String(q.area));
+  if (q.q) {
+    const like = `%${String(q.q).trim()}%`;
+    params.push(like, like);
+    where.push(`(h.name ILIKE $${params.length - 1} OR h.area ILIKE $${params.length})`);
+  }
+  if (q.capacity) add('h.capacity >= ?', toInt(q.capacity, 0));
+  if (q.price) add('h.price_from <= ?', toInt(q.price, 0));
+  if (q.minPrice) add('h.price_from >= ?', toInt(q.minPrice, 0));
+  if (q.maxPrice) add('h.price_from <= ?', toInt(q.maxPrice, 0));
+
+  const date = q.date ? isoDate(q.date) : null;
+  if (date) {
+    params.push(date);
+    const p = `$${params.length}`;
+    where.push(`NOT EXISTS (
+      SELECT 1 FROM hall_dates d WHERE d.hall_id = h.id AND d.date = ${p} AND d.state IN ('booked','hold')
+    ) AND NOT EXISTS (
+      SELECT 1 FROM bookings b2 WHERE b2.hall_id = h.id AND b2.date = ${p} AND b2.status IN ('requested','confirmed')
+    )`);
+  }
+
+  const rows = await db.all(
+    `SELECT ${HALL_COLUMNS} FROM halls h LEFT JOIN users u ON u.id = h.owner_id
+      WHERE ${where.join(' AND ')} ORDER BY h.id ASC`,
+    params
+  );
+  res.json({ halls: rows.map(hallJson), count: rows.length });
+}));
+
+app.get('/api/halls/:id', asyncRoute(async (req, res) => {
+  const id = toInt(req.params.id);
+  if (!id) return fail(res, 400, 'رقم الصالة غير صحيح');
+
+  const row = await db.get(
+    `SELECT ${HALL_COLUMNS} FROM halls h LEFT JOIN users u ON u.id = h.owner_id WHERE h.id = $1`,
+    [id]
+  );
+  if (!row) return fail(res, 404, 'الصالة غير موجودة');
+  const isOwner = req.user && row.owner_id === req.user.id;
+  const isAdmin = req.user && req.user.role === 'admin';
+  if (row.status !== 'published' && !isOwner && !isAdmin) return fail(res, 404, 'الصالة غير موجودة');
+
+  const ratings = await db.all(
+    `SELECT r.id, r.stars, r.comment, r.created_at, u.name AS user_name
+       FROM ratings r JOIN users u ON u.id = r.user_id
+      WHERE r.hall_id = $1 ORDER BY r.created_at DESC`,
+    [id]
+  );
+  res.json({ hall: hallJson(row), ratings, reviews_count: ratings.length });
+}));
+
+function hallPayload(body, { partial = false } = {}) {
+  const out = {};
+  const set = (key, value) => { if (value !== undefined) out[key] = value; };
+
+  set('name', body.name === undefined ? undefined : String(body.name).trim());
+  set('city', body.city === undefined ? undefined : String(body.city).trim() || 'صنعاء');
+  set('area', body.area === undefined ? undefined : String(body.area).trim());
+  set('capacity', body.capacity === undefined ? undefined : toInt(body.capacity, 150));
+  set('price_from', body.price_from === undefined ? undefined : toInt(body.price_from, 100000));
+  if (body.cover_url !== undefined) out.cover_url = String(body.cover_url || '').trim() || null;
+  if (body.description !== undefined) out.description = String(body.description || '').trim();
+  if (body.gallery !== undefined) {
+    const arr = Array.isArray(body.gallery) ? body.gallery : parseJson(body.gallery, []);
+    out.gallery_json = JSON.stringify(arr.filter((x) => typeof x === 'string' && x).slice(0, 12));
+  }
+  if (body.services !== undefined || body.features !== undefined) {
+    const src = body.services !== undefined ? body.services : body.features;
+    const arr = Array.isArray(src) ? src : parseJson(src, []);
+    out.services_json = JSON.stringify(arr.map((x) => String(x).trim()).filter(Boolean).slice(0, 24));
+  }
+  if (body.status !== undefined) {
+    const status = String(body.status);
+    if (!['draft', 'published'].includes(status)) return { error: 'حالة الصالة لازم تكون draft أو published' };
+    out.status = status;
+  }
+  if (body.tag !== undefined) out.tag = String(body.tag || '').trim().slice(0, 40) || null;
+  if (body.type !== undefined) out.type = String(body.type || 'أعراس').trim().slice(0, 40);
+  if (body.phone !== undefined) out.phone = String(body.phone || '').replace(/[^\d+]/g, '') || null;
+  if (body.video_url !== undefined) out.video_url = String(body.video_url || '').trim() || null;
+  if (body.visible !== undefined) out.visible = Boolean(body.visible);
+
+  if (!partial) {
+    if (!out.name || out.name.length < 2) return { error: 'اسم الصالة مطلوب' };
+    if (!out.area) return { error: 'منطقة الصالة مطلوبة' };
+    out.city = out.city || 'صنعاء';
+    out.capacity = out.capacity || 150;
+    out.price_from = out.price_from || 100000;
+  }
+  return { value: out };
+}
+
+app.post('/api/halls', auth.requireAuth, auth.requireRole('owner', 'admin'), asyncRoute(async (req, res) => {
+  const body = req.body || {};
+  const parsed = hallPayload(body);
+  if (parsed.error) return fail(res, 400, parsed.error);
+  const v = parsed.value;
+  const ownerId = req.user.role === 'admin' ? toInt(body.owner_id, req.user.id) : req.user.id;
+
+  const row = await db.get(
+    `INSERT INTO halls (owner_id, name, city, area, capacity, price_from, cover_url, gallery_json,
+                        description, services_json, status, tag, type, phone, video_url, visible)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+     RETURNING *`,
+    [
+      ownerId, v.name, v.city, v.area, v.capacity, v.price_from, v.cover_url || null,
+      v.gallery_json || '[]', v.description || null, v.services_json || '[]',
+      v.status || 'draft', v.tag || null, v.type || 'أعراس', v.phone || null,
+      v.video_url || null, v.visible === undefined ? true : v.visible,
+    ]
+  );
+  res.status(201).json({ hall: hallJson(row) });
+}));
+
+app.patch('/api/halls/:id', auth.requireAuth, asyncRoute(async (req, res) => {
+  const id = toInt(req.params.id);
+  const hall = await db.get('SELECT * FROM halls WHERE id = $1', [id]);
+  if (!hall) return fail(res, 404, 'الصالة غير موجودة');
+  if (hall.owner_id !== req.user.id && req.user.role !== 'admin') {
+    return fail(res, 403, 'ما عندك صلاحية تعديل هذه الصالة');
+  }
+
+  const parsed = hallPayload(req.body || {}, { partial: true });
+  if (parsed.error) return fail(res, 400, parsed.error);
+  const v = parsed.value;
+  const keys = Object.keys(v);
+  if (!keys.length) return fail(res, 400, 'ما فيه أي حقل للتحديث');
+
+  const sets = keys.map((k, i) => `${k} = $${i + 2}`).join(', ');
+  const row = await db.get(
+    `UPDATE halls SET ${sets}, updated_at = now() WHERE id = $1 RETURNING *`,
+    [id, ...keys.map((k) => v[k])]
+  );
+  res.json({ hall: hallJson(row) });
+}));
+
+app.get('/api/halls/:id/dates', asyncRoute(async (req, res) => {
+  const id = toInt(req.params.id);
+  if (!id) return fail(res, 400, 'رقم الصالة غير صحيح');
+  const explicit = await db.all(
+    `SELECT to_char(date, 'YYYY-MM-DD') AS date, state FROM hall_dates WHERE hall_id = $1 ORDER BY date`,
+    [id]
+  );
+  const active = await db.all(
+    `SELECT to_char(date, 'YYYY-MM-DD') AS date, status FROM bookings
+      WHERE hall_id = $1 AND status IN ('requested','confirmed')`,
+    [id]
+  );
+  const map = new Map();
+  for (const row of active) map.set(row.date, row.status === 'confirmed' ? 'booked' : 'hold');
+  for (const row of explicit) {
+    if (row.state === 'available') map.delete(row.date);
+    else if (row.state === 'booked' || !map.has(row.date)) map.set(row.date, row.state);
+  }
+  const dates = [...map.entries()]
+    .map(([date, state]) => ({ date, state }))
+    .sort((a, b) => a.date.localeCompare(b.date));
+  res.json({ hall_id: id, dates });
+}));
+
+/** امتداد للواجهة: صاحب الصالة يحظر/يفتح مواعيد دفعة واحدة. */
+app.post('/api/halls/:id/dates', auth.requireAuth, asyncRoute(async (req, res) => {
+  const id = toInt(req.params.id);
+  const hall = await db.get('SELECT id, owner_id FROM halls WHERE id = $1', [id]);
+  if (!hall) return fail(res, 404, 'الصالة غير موجودة');
+  if (hall.owner_id !== req.user.id && req.user.role !== 'admin') {
+    return fail(res, 403, 'ما عندك صلاحية تعديل مواعيد هذه الصالة');
+  }
+
+  const body = req.body || {};
+  const raw = Array.isArray(body.dates) ? body.dates : [body.date];
+  const dates = raw.map(isoDate).filter(Boolean);
+  const state = String(body.state || 'booked');
+  if (!dates.length) return fail(res, 400, 'اختر التاريخ أول');
+  if (!['available', 'booked', 'hold'].includes(state)) return fail(res, 400, 'حالة الموعد غير صحيحة');
+
+  await db.tx(async (client) => {
+    for (const date of dates) {
+      if (state === 'available') {
+        await client.query(`DELETE FROM hall_dates WHERE hall_id = $1 AND date = $2 AND state <> 'booked'`, [id, date]);
+      } else {
+        await client.query(
+          `INSERT INTO hall_dates (hall_id, date, state) VALUES ($1,$2,$3)
+           ON CONFLICT (hall_id, date) DO UPDATE SET state = EXCLUDED.state
+           WHERE hall_dates.state <> 'booked'`,
+          [id, date, state]
+        );
+      }
+    }
+  });
+
+  res.json({ ok: true, hall_id: id, count: dates.length, state });
+}));
+
+/* ─────────────────────────── الحجوزات ─────────────────────────── */
+
+const BUSY = 'هذا اليوم محجوز أو عليه طلب قيد المراجعة، اختر يوماً آخر';
+
+app.post('/api/bookings', auth.requireAuth, asyncRoute(async (req, res) => {
+  const body = req.body || {};
+  const hallId = toInt(body.hall_id !== undefined ? body.hall_id : body.hallId);
+  const date = isoDate(body.date);
+  const guests = toInt(body.guests, null);
+  if (!hallId) return fail(res, 400, 'حدد الصالة المطلوبة');
+  if (!date) return fail(res, 400, 'اختر تاريخ المناسبة بصيغة سنة-شهر-يوم');
+
+  const hall = await db.get('SELECT id, name, status, price_from FROM halls WHERE id = $1', [hallId]);
+  if (!hall) return fail(res, 404, 'الصالة غير موجودة');
+  if (hall.status !== 'published') return fail(res, 409, 'هذه الصالة غير منشورة للحجز حالياً');
+  if (guests !== null && (guests < 1 || guests > 5000)) return fail(res, 400, 'عدد الحضور غير منطقي');
+
+  const outcome = await db.tx(async (client) => {
+    const blocked = await client.query(
+      `SELECT state FROM hall_dates WHERE hall_id = $1 AND date = $2 AND state IN ('booked','hold')`,
+      [hallId, date]
+    );
+    if (blocked.rows.length) return { conflict: BUSY };
+
+    const active = await client.query(
+      `SELECT 1 FROM bookings WHERE hall_id = $1 AND date = $2 AND status IN ('requested','confirmed')`,
+      [hallId, date]
+    );
+    if (active.rows.length) return { conflict: BUSY };
+
+    let inserted;
+    try {
+      inserted = await client.query(
+        `INSERT INTO bookings (hall_id, customer_id, date, guests, note, status, pack, event_type, price, payment_status, notice)
+         VALUES ($1,$2,$3,$4,$5,'requested',$6,$7,$8,$9,$10)
+         RETURNING id`,
+        [
+          hallId, req.user.id, date, guests, String(body.note || '').trim() || null,
+          String(body.pack || 'الأساسية').trim().slice(0, 40),
+          String(body.event_type || body.type || 'حفل زفاف').trim().slice(0, 40),
+          toInt(body.price, hall.price_from),
+          'بانتظار تأكيد الصالة',
+          noticeFor('requested', hall.name),
+        ]
+      );
+    } catch (err) {
+      if (err && err.code === '23505') return { conflict: BUSY };
+      throw err;
+    }
+
+    await client.query(
+      `INSERT INTO hall_dates (hall_id, date, state) VALUES ($1,$2,'hold')
+       ON CONFLICT (hall_id, date) DO UPDATE SET state = 'hold' WHERE hall_dates.state <> 'booked'`,
+      [hallId, date]
+    );
+
+    const row = await client.query(`${BOOKING_SELECT} WHERE b.id = $1`, [inserted.rows[0].id]);
+    return { row: row.rows[0] };
+  });
+
+  if (outcome.conflict) return fail(res, 409, outcome.conflict);
+  res.status(201).json({ booking: bookingJson(outcome.row) });
+}));
+
+app.get('/api/bookings/mine', auth.requireAuth, asyncRoute(async (req, res) => {
+  const as = String((req.query && req.query.as) || 'customer');
+
+  if (as === 'owner') {
+    const rows = await db.all(
+      `${BOOKING_SELECT} WHERE h.owner_id = $1 ORDER BY b.created_at DESC, b.id DESC`,
+      [req.user.id]
+    );
+    return res.json({ bookings: rows.map(bookingJson), scope: 'owner', count: rows.length });
+  }
+
+  const rows = await db.all(
+    `${BOOKING_SELECT} WHERE b.customer_id = $1 ORDER BY b.created_at DESC, b.id DESC`,
+    [req.user.id]
+  );
+  res.json({ bookings: rows.map(bookingJson), scope: 'customer', count: rows.length });
+}));
+
+app.patch('/api/bookings/:id', auth.requireAuth, asyncRoute(async (req, res) => {
+  const id = toInt(req.params.id);
+  const wanted = String((req.body || {}).status || '').trim();
+  if (!['confirmed', 'rejected', 'cancelled', 'requested'].includes(wanted)) {
+    return fail(res, 400, 'حالة الحجز غير معروفة');
+  }
+
+  const booking = await db.get(
+    `SELECT b.*, h.owner_id, h.name AS hall_name FROM bookings b JOIN halls h ON h.id = b.hall_id WHERE b.id = $1`,
+    [id]
+  );
+  if (!booking) return fail(res, 404, 'الحجز غير موجود');
+
+  const isCustomer = booking.customer_id === req.user.id;
+  const isOwner = booking.owner_id === req.user.id;
+  const isAdmin = req.user.role === 'admin';
+
+  if (wanted === 'cancelled') {
+    if (!isCustomer && !isAdmin) return fail(res, 403, 'الإلغاء من حق صاحب الحجز فقط');
+    if (!['requested', 'confirmed'].includes(booking.status)) {
+      return fail(res, 409, 'هذا الحجز ما يمكن إلغاؤه في حالته الحالية');
+    }
+  } else {
+    if (!isOwner && !isAdmin) return fail(res, 403, 'تأكيد الحجز أو رفضه من حق صاحب الصالة فقط');
+    if (!['requested', 'confirmed'].includes(booking.status)) {
+      return fail(res, 409, 'هذا الحجز مغلق، ما يمكن تغيير حالته');
+    }
+    if (booking.status === 'confirmed' && wanted === 'confirmed') return fail(res, 409, 'هذا الحجز مؤكد من قبل');
+  }
+
+  const updated = await db.tx(async (client) => {
+    const row = await client.query(
+      `UPDATE bookings SET status = $2, notice = $3, payment_status = $4, updated_at = now()
+        WHERE id = $1 RETURNING id`,
+      [
+        id,
+        wanted,
+        noticeFor(wanted, booking.hall_name),
+        wanted === 'confirmed' ? 'بانتظار دفع العربون' : booking.payment_status,
+      ]
+    );
+
+    if (wanted === 'confirmed') {
+      await client.query(
+        `INSERT INTO hall_dates (hall_id, date, state) VALUES ($1,$2,'booked')
+         ON CONFLICT (hall_id, date) DO UPDATE SET state = 'booked'`,
+        [booking.hall_id, booking.date]
+      );
+    } else if (wanted === 'rejected' || wanted === 'cancelled') {
+      await client.query(
+        `DELETE FROM hall_dates WHERE hall_id = $1 AND date = $2 AND state = 'hold'`,
+        [booking.hall_id, booking.date]
+      );
+    }
+
+    const full = await client.query(`${BOOKING_SELECT} WHERE b.id = $1`, [row.rows[0].id]);
+    return full.rows[0];
+  });
+
+  res.json({ booking: bookingJson(updated) });
+}));
+
+/* ─────────────────────────── التقييمات ─────────────────────────── */
+
+app.post('/api/halls/:id/ratings', auth.requireAuth, asyncRoute(async (req, res) => {
+  const hallId = toInt(req.params.id);
+  const body = req.body || {};
+  const stars = toInt(body.stars, null);
+  const comment = String(body.comment || '').trim().slice(0, 600);
+
+  if (!hallId) return fail(res, 400, 'رقم الصالة غير صحيح');
+  if (stars === null || stars < 1 || stars > 5) return fail(res, 400, 'التقييم من نجمة إلى خمس نجوم');
+
+  const hall = await db.get('SELECT id FROM halls WHERE id = $1', [hallId]);
+  if (!hall) return fail(res, 404, 'الصالة غير موجودة');
+
+  const saved = await db.get(
+    `INSERT INTO ratings (hall_id, user_id, stars, comment) VALUES ($1,$2,$3,$4)
+     ON CONFLICT (hall_id, user_id) DO UPDATE
+       SET stars = EXCLUDED.stars, comment = EXCLUDED.comment, created_at = now()
+     RETURNING id, stars, comment, created_at`,
+    [hallId, req.user.id, stars, comment || null]
+  );
+
+  const avg = await db.get(
+    `UPDATE halls
+        SET rating = COALESCE((SELECT ROUND(AVG(stars)::numeric, 1) FROM ratings WHERE hall_id = $1), rating),
+            updated_at = now()
+      WHERE id = $1
+      RETURNING rating`,
+    [hallId]
+  );
+
+  const ratings = await db.all(
+    `SELECT r.id, r.stars, r.comment, r.created_at, u.name AS user_name
+       FROM ratings r JOIN users u ON u.id = r.user_id WHERE r.hall_id = $1 ORDER BY r.created_at DESC`,
+    [hallId]
+  );
+
+  res.status(201).json({ rating: Number(avg.rating), my_rating: saved, ratings, reviews_count: ratings.length });
+}));
+
+/* ─────────────────────────── الخدمات والعروض ─────────────────────────── */
+
+app.get('/api/services', asyncRoute(async (req, res) => {
+  const q = req.query || {};
+  const where = ["status = 'published'"];
+  const params = [];
+  if (q.category) { params.push(String(q.category)); where.push(`category = $${params.length}`); }
+  if (q.city) { params.push(String(q.city)); where.push(`city = $${params.length}`); }
+  if (q.q) {
+    params.push(`%${String(q.q).trim()}%`);
+    where.push(`(title ILIKE $${params.length} OR category ILIKE $${params.length})`);
+  }
+
+  const rows = await db.all(
+    `SELECT id, category, title, price, phone, city, description, image_url, unit, status, created_at
+       FROM services WHERE ${where.join(' AND ')} ORDER BY id ASC`,
+    params
+  );
+  res.json({ services: rows, count: rows.length });
+}));
+
+app.get('/api/offers', asyncRoute(async (_req, res) => {
+  const rows = await db.all(
+    `SELECT ${HALL_COLUMNS} FROM halls h LEFT JOIN users u ON u.id = h.owner_id
+      WHERE h.status = 'published' AND h.visible = true
+      ORDER BY h.rating DESC, h.price_from ASC LIMIT 8`
+  );
+  const offers = rows.map((row, i) => ({
+    id: row.id,
+    hall_id: row.id,
+    badge: i === 0 ? 'عرض مميز' : 'باقات متاحة',
+    title: row.name,
+    subtitle: `السعر يبدأ من ${row.price_from} ريال`,
+    price: row.price_from,
+    hall: hallJson(row),
+  }));
+  res.json({ offers, count: offers.length });
+}));
+
+/* ─────────────────────────── الإدارة ─────────────────────────── */
+
+const requireAdmin = [auth.requireAuth, auth.requireRole('admin')];
+
+app.get('/api/admin/summary', requireAdmin, asyncRoute(async (_req, res) => {
+  const counts = await db.get(`
+    SELECT
+      (SELECT COUNT(*) FROM halls) AS halls_total,
+      (SELECT COUNT(*) FROM halls WHERE status = 'published') AS halls_published,
+      (SELECT COUNT(*) FROM halls WHERE status = 'draft') AS halls_draft,
+      (SELECT COUNT(*) FROM users) AS users_total,
+      (SELECT COUNT(*) FROM users WHERE role = 'owner') AS owners,
+      (SELECT COUNT(*) FROM users WHERE role = 'customer') AS customers,
+      (SELECT COUNT(*) FROM bookings) AS bookings_total,
+      (SELECT COUNT(*) FROM bookings WHERE status = 'requested') AS bookings_requested,
+      (SELECT COUNT(*) FROM bookings WHERE status = 'confirmed') AS bookings_confirmed,
+      (SELECT COUNT(*) FROM bookings WHERE status = 'cancelled') AS bookings_cancelled,
+      (SELECT COUNT(*) FROM bookings WHERE status = 'rejected') AS bookings_rejected,
+      (SELECT COUNT(*) FROM ratings) AS ratings_total,
+      (SELECT COUNT(*) FROM services WHERE status = 'published') AS services_total,
+      (SELECT COALESCE(SUM(price), 0) FROM bookings WHERE status = 'confirmed') AS confirmed_value
+  `);
+  const summary = {};
+  for (const [k, v] of Object.entries(counts)) summary[k] = Number(v);
+  summary.generated_at = new Date().toISOString();
+  res.json({ summary });
+}));
+
+app.patch('/api/admin/halls/:id', requireAdmin, asyncRoute(async (req, res) => {
+  const id = toInt(req.params.id);
+  const body = req.body || {};
+  const sets = [];
+  const params = [id];
+  if (body.status !== undefined) {
+    if (!['draft', 'published'].includes(String(body.status))) return fail(res, 400, 'حالة الصالة غير صحيحة');
+    params.push(String(body.status));
+    sets.push(`status = $${params.length}`);
+  }
+  if (body.visible !== undefined) {
+    params.push(Boolean(body.visible));
+    sets.push(`visible = $${params.length}`);
+  }
+  if (!sets.length) return fail(res, 400, 'ما فيه أي حقل للتحديث');
+
+  const row = await db.get(
+    `UPDATE halls SET ${sets.join(', ')}, updated_at = now() WHERE id = $1 RETURNING *`,
+    params
+  );
+  if (!row) return fail(res, 404, 'الصالة غير موجودة');
+  res.json({ hall: hallJson(row) });
+}));
+
+app.patch('/api/admin/users/:id', requireAdmin, asyncRoute(async (req, res) => {
+  const id = toInt(req.params.id);
+  const role = String((req.body || {}).role || '').trim();
+  if (!['customer', 'owner', 'admin'].includes(role)) {
+    return fail(res, 400, 'الدور لازم يكون customer أو owner أو admin');
+  }
+
+  const row = await db.get(
+    `UPDATE users SET role = $2 WHERE id = $1 RETURNING id, phone, name, role, created_at`,
+    [id, role]
+  );
+  if (!row) return fail(res, 404, 'المستخدم غير موجود');
+  res.json({ user: auth.publicUser(row) });
+}));
+
+app.get('/api/admin/users', requireAdmin, asyncRoute(async (req, res) => {
+  const q = req.query || {};
+  const params = [];
+  let where = '';
+  if (q.q) {
+    params.push(`%${String(q.q).trim()}%`);
+    where = 'WHERE phone ILIKE $1 OR name ILIKE $1';
+  }
+  const rows = await db.all(
+    `SELECT id, phone, name, role, created_at FROM users ${where} ORDER BY id ASC LIMIT 200`,
+    params
+  );
+  res.json({ users: rows.map(auth.publicUser), count: rows.length });
+}));
+
+/* ─────────────────────────── 404 والأخطاء ─────────────────────────── */
+
+app.use('/api', (_req, res) => fail(res, 404, 'المسار غير موجود'));
+
+// eslint-disable-next-line no-unused-vars
+app.use((err, _req, res, _next) => {
+  const status = err && err.status ? err.status : 500;
+  if (status >= 500) console.error('[خطأ]', err && (err.stack || err.message));
+  res.status(status).json({ error: status >= 500 ? 'صار خطأ في الخادم، جرّب بعد شوي' : err.message });
+});
+
+module.exports = { app };

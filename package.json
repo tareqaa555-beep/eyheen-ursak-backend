@@ -1,0 +1,25 @@
+{
+  "name": "eyheen-ursak-backend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "خادم تطبيق ايحين عرسك؟ — صالات الأعراس والحجوزات (Express + Postgres على Render)",
+  "main": "server.js",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node scripts/migrate.js && node server.js",
+    "migrate": "node scripts/migrate.js",
+    "seed": "node scripts/seed.js",
+    "test": "node --test test/api.test.js"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "express-rate-limit": "^7.5.0",
+    "jsonwebtoken": "^9.0.2",
+    "pg": "^8.13.1"
+  }
+}
