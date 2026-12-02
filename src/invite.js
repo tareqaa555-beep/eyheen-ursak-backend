@@ -110,10 +110,15 @@ async function loadNotebook(userId) {
 
 async function designOf(notebookId) {
   const row = await db.get('SELECT * FROM invite_design WHERE notebook_id = $1', [notebookId]);
+  const ph = await db.get('SELECT updated_at FROM invite_photo WHERE notebook_id = $1', [notebookId]);
   return {
     template: row ? row.template : 'auto',
+    palette: row && row.palette ? row.palette : 'original',
+    verse: row && row.verse ? row.verse : 'auto',
     reminders_enabled: row ? Boolean(row.reminders_enabled) : true,
     tickets: row ? Boolean(row.tickets) : false,
+    photo_url: ph ? `${PUBLIC_BASE}/api/invite/photo/${notebookId}?v=${Date.parse(ph.updated_at) || 0}` : '',
+    has_photo: Boolean(ph),
     updated_at: row ? stamp(row.updated_at) : null,
   };
 }
@@ -148,6 +153,9 @@ async function inviteSettings(nb) {
 function viewOf(nb, inv, design, guestName) {
   return {
     template: design.template,
+    palette: design.palette || 'original',
+    verse: design.verse || 'auto',
+    photo_url: design.photo_url || '',
     occasion: nb.occasion,
     occasion_name: inv.occasion_name,
     when_text: inv.date_text,
@@ -245,7 +253,7 @@ function guestDoc(view, g, opts) {
     : TPL.html(view, { unit: 3.9 });
 
   return `<!doctype html><html lang="ar" dir="rtl"><head>${head}
-${fontCss(o.relativeFonts)}${baseCss()}<style>${TPL.CSS}</style>
+${fontCss(o.relativeFonts)}${baseCss()}${TPL.CSS}
 <style>.sheet{background:#20171a}</style></head>
 <body><div class="sheet">${cover}
 <div class="rsvp">${rsvpInner}</div></div></body></html>`;
@@ -295,27 +303,90 @@ async function saveDesign(req, res) {
   const reminders = body.reminders_enabled === undefined ? cur.reminders_enabled : Boolean(body.reminders_enabled);
   const tickets = body.tickets === undefined ? cur.tickets : Boolean(body.tickets);
 
+  let palette = cur.palette || 'original';
+  if (body.palette !== undefined) {
+    const p = String(body.palette || '').trim();
+    if (!TPL.PALETTES.some((x) => x.key === p)) return fail(res, 400, 'لوحة ألوان غير معروفة');
+    palette = p;
+  }
+  let verse = cur.verse || 'auto';
+  if (body.verse !== undefined) {
+    const v = String(body.verse || '').trim();
+    if (!['auto', 'full', 'short', 'none'].includes(v)) return fail(res, 400, 'اختيار آية غير معروف');
+    verse = v;
+  }
+
   await db.query(
-    `INSERT INTO invite_design (notebook_id, template, reminders_enabled, tickets)
-     VALUES ($1,$2,$3,$4)
+    `INSERT INTO invite_design (notebook_id, template, palette, verse, reminders_enabled, tickets)
+     VALUES ($1,$2,$3,$4,$5,$6)
      ON CONFLICT (notebook_id) DO UPDATE SET
        template = EXCLUDED.template,
+       palette = EXCLUDED.palette,
+       verse = EXCLUDED.verse,
        reminders_enabled = EXCLUDED.reminders_enabled,
        tickets = EXCLUDED.tickets,
        updated_at = now()`,
-    [nb.id, template, reminders, tickets]
+    [nb.id, template, palette, verse, reminders, tickets]
   );
   const design = await designOf(nb.id);
   const applied = TPL.templateFor(design.template, nb.occasion);
   res.json({
     design,
-    applied: { key: applied.key, label: applied.label, eyebrow: applied.eyebrow },
-    message: `القالب انحفظ — ${applied.label} على صفحة الضيف والكرت وملف الطباعة`,
+    applied: {
+      key: applied.key, label: applied.label, eyebrow: applied.eyebrow,
+      palette: TPL.PALETTES.find((p) => p.key === design.palette) || TPL.PALETTES[0],
+    },
+    message: 'انحفظ — نفس الشكل على صفحة الضيف والكرت وملف الطباعة',
   });
 }
 
 router.put('/api/invite/design', auth.requireAuth, asyncRoute(saveDesign));
 router.patch('/api/invite/design', auth.requireAuth, asyncRoute(saveDesign));
+
+/* ─────────────────────── صورة الدعوة ───────────────────────
+ * العميل يرفع صورة مقصوصة من الجهاز (تُعاد ترميزها هناك فيزول EXIF).
+ * نخزّنها في جدول خاص بالدعوة حتى لا نلمس جدول photos المشترك.
+ */
+const PHOTO_MAX_BYTES = 700 * 1024;
+
+router.post('/api/invite/photo', auth.requireAuth, asyncRoute(async (req, res) => {
+  const nb = await loadNotebook(req.user.id);
+  if (!nb) return fail(res, 404, 'ما قدرنا نفتح دفترك');
+  const raw = String((req.body || {}).data || '');
+  const m = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(raw);
+  if (!m) return fail(res, 400, 'أرسل الصورة من الاستوديو (JPG أو PNG)');
+  const mime = m[1];
+  const bytes = Buffer.from(m[2], 'base64');
+  if (!bytes.length) return fail(res, 400, 'الصورة فاضية');
+  if (bytes.length > PHOTO_MAX_BYTES) return fail(res, 413, 'الصورة كبيرة — صغّرها من الاستوديو أولاً');
+  await db.query(
+    `INSERT INTO invite_photo (notebook_id, mime, bytes, updated_at)
+     VALUES ($1,$2,$3,now())
+     ON CONFLICT (notebook_id) DO UPDATE SET mime = EXCLUDED.mime, bytes = EXCLUDED.bytes, updated_at = now()`,
+    [nb.id, mime, bytes]
+  );
+  const design = await designOf(nb.id);
+  res.json({ ok: true, design, photo_url: design.photo_url, message: 'الصورة انحفظت — تطلع في الدعوة والكرت والطباعة' });
+}));
+
+router.delete('/api/invite/photo', auth.requireAuth, asyncRoute(async (req, res) => {
+  const nb = await loadNotebook(req.user.id);
+  if (!nb) return fail(res, 404, 'ما قدرنا نفتح دفترك');
+  await db.query('DELETE FROM invite_photo WHERE notebook_id = $1', [nb.id]);
+  res.json({ ok: true, has_photo: false, message: 'انشالت الصورة' });
+}));
+
+/** عامة: الصورة نفسها — بلا بيانات صاحبها، وبتخزين مؤقت في المتصفح. */
+router.get('/api/invite/photo/:notebook', asyncRoute(async (req, res) => {
+  const id = Number(req.params.notebook);
+  if (!Number.isFinite(id) || id <= 0) return res.status(404).end();
+  const row = await db.get('SELECT mime, bytes FROM invite_photo WHERE notebook_id = $1', [id]);
+  if (!row || !row.bytes) return res.status(404).end();
+  res.set('Content-Type', row.mime || 'image/jpeg');
+  res.set('Cache-Control', 'public, max-age=86400');
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.end(row.bytes);
+}));
 
 /* ─────────────────────── المعاينة ─────────────────────── */
 
@@ -450,7 +521,7 @@ router.get('/r/:token/print', pageLimiter, asyncRoute(async (req, res) => {
     `default-src 'none'; img-src 'self' data: blob:; style-src 'unsafe-inline'; font-src ${FRONTEND_BASE}; script-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'`);
   res.send(`<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>طباعة الدعوة ${sizeKey.toUpperCase()} — ${H(inv.occasion_name)}</title>
-${fontCss()}<style>${TPL.CSS}</style>
+${fontCss()}${TPL.CSS}
 <style>
 @page{size:${size.w}mm ${size.h}mm;margin:0}
 html,body{margin:0;padding:0;background:#ece7e1}
@@ -482,17 +553,27 @@ html,body{margin:0;padding:0;background:#ece7e1}
     btn.disabled=true;btn.textContent='جاري التجهيز…';
     var go=function(){
       try{
-        var c=document.createElement('canvas');c.width=px.w;c.height=px.h;
-        INVITE_TPL.poster(c,view,{guest:guest});
-        var url=c.toDataURL('image/jpeg',0.93);
-        var blob=INVITE_TPL.pdfFromJpeg(url.split(',')[1],c.width,c.height,pt[0],pt[1]);
-        var name='invitation-${sizeKey}-'+Date.now()+'.pdf';
-        var file=new File([blob],name,{type:'application/pdf'});
-        var save=function(){var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;document.body.appendChild(a);a.click();setTimeout(function(){URL.revokeObjectURL(a.href);a.remove();},4000);done();};
-        if(navigator.canShare&&navigator.canShare({files:[file]})){
-          navigator.share({files:[file],title:'دعوة'}).then(done,function(){save();});
-        } else save();
-      }catch(e){done();alert('ما قدرنا نجهّز الملف — استخدم زر الطباعة واختر «حفظ كـPDF».');}
+        var draw=function(img){
+          try{
+            var c=document.createElement('canvas');c.width=px.w;c.height=px.h;
+            INVITE_TPL.poster(c,view,{guest:guest,photo:img||null});
+            var url=c.toDataURL('image/jpeg',0.93);
+            var blob=INVITE_TPL.pdfFromJpeg(url.split(',')[1],c.width,c.height,pt[0],pt[1]);
+            var name='invitation-${sizeKey}-'+Date.now()+'.pdf';
+            var file=new File([blob],name,{type:'application/pdf'});
+            var save=function(){var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;document.body.appendChild(a);a.click();setTimeout(function(){URL.revokeObjectURL(a.href);a.remove();},4000);done();};
+            if(navigator.canShare&&navigator.canShare({files:[file]})){
+              navigator.share({files:[file],title:'دعوة'}).then(done,function(){save();});
+            } else save();
+          }catch(e){done();alert('ما قدرنا نجهّز الملف — استخدم زر الطباعة واختر «حفظ كـPDF».');}
+        };
+        if(view.photo_url){
+          var im=new Image();im.crossOrigin='anonymous';
+          im.onload=function(){draw(im);};
+          im.onerror=function(){draw(null);};
+          im.src=view.photo_url+'&_='+Date.now();
+        } else draw(null);
+      }catch(e){done();}
     };
     if(document.fonts&&document.fonts.load){
       Promise.all([
