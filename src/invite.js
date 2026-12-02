@@ -197,6 +197,8 @@ function fontCss(rel) {
 @font-face{font-family:Amiri;src:url(${base}assets/fonts/amiri-arabic-700.woff2) format('woff2');font-weight:700;font-display:swap}
 @font-face{font-family:Tajawal;src:url(${base}assets/fonts/tajawal-arabic-400.woff2) format('woff2');font-weight:400;font-display:swap}
 @font-face{font-family:Tajawal;src:url(${base}assets/fonts/tajawal-arabic-700.woff2) format('woff2');font-weight:700;font-display:swap}
+@font-face{font-family:'Amiri Quran';src:url(${base}assets/fonts/amiri-quran-arabic-400.woff2) format('woff2');font-weight:400;font-display:swap}
+@font-face{font-family:'Reem Kufi';src:url(${base}assets/fonts/reem-kufi-arabic-400.woff2) format('woff2');font-weight:400 700;font-display:swap}
 </style>`;
 }
 
