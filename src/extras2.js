@@ -281,8 +281,8 @@ async function ensureNotebook(userId) {
   const title = booking ? `مناسبة ${booking.hall_name}` : 'مناسبتي';
   const occasion = booking && occasionOk(booking.occasion) ? booking.occasion : 'عرس';
   const created = await db.get(
-    `INSERT INTO notebooks (customer_id, title, occasion, event_date, slot, hall_id, venue_name)
-     VALUES ($1,$2,$3,$4::date,$5,$6,$7)
+    `INSERT INTO notebooks (customer_id, title, occasion, event_date, slot, hall_id, venue_name, tickets_enabled)
+     VALUES ($1,$2,$3,$4::date,$5,$6,$7,$3 IN ('مؤتمر','معرض','تخرج'))
      ON CONFLICT DO NOTHING
      RETURNING id`,
     [userId, title, occasion, booking ? booking.date : null, booking ? booking.slot : 'full', booking ? booking.hall_id : null, booking ? booking.hall_name : null]
