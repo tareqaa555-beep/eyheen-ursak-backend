@@ -308,13 +308,14 @@ router.get('/api/tickets', auth.requireAuth, asyncRoute(async (req, res) => {
 /* GET /api/tickets/occasions — مناسبات صاحب الصالة التي عليها تذاكر (لبوابة الشريك). */
 router.get('/api/tickets/occasions', auth.requireAuth, asyncRoute(async (req, res) => {
   const user = req.user;
+  const isAdmin = user.role === 'admin';
   const rows = await db.all(
     `${SERIES_SELECT}
       WHERE n.tickets_enabled
-        AND (${user.role === 'admin' ? 'TRUE' : 'h.owner_id = $1 OR n.customer_id = $1'})
+        AND (${isAdmin ? 'TRUE' : 'h.owner_id = $1 OR n.customer_id = $1'})
       ORDER BY n.event_date DESC NULLS LAST, n.id DESC
       LIMIT 50`,
-    [user.id]
+    isAdmin ? [] : [user.id]
   );
   const list = [];
   for (const row of rows) {
