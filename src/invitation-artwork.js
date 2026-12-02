@@ -434,8 +434,20 @@ function decorate(html, art, opt) {
   if (!html || typeof html !== 'string' || !art) return html;
   const alt = opt && opt.name ? `دعوة ${opt.name}` : 'دعوة المناسبة';
   const dark = html.indexOf('class="inv ') !== -1 || html.indexOf('class="inv"') !== -1;
+  const viaColor = dark ? '#e7d2c2' : '#8a7a74';
+  const viaDiv =
+    `<div class="artvia" style="font-size:10.5px;color:${viaColor};text-align:center;margin:6px 0 10px;letter-spacing:.2px">via مناسباتك</div>`;
   let out = html;
-  if (out.indexOf('artimg') === -1) {
+
+  // قالب الصفحة قد يعرض الصورة بنفسه (قالب الدعوة الجديد يعرضها كغلاف) — ما نكرّرها.
+  const shownByTemplate = out.indexOf(art.url) !== -1;
+  if (shownByTemplate) {
+    if (out.indexOf('artvia') === -1) {
+      const at = out.indexOf(art.url);
+      const close = out.indexOf('</a>', at);
+      if (close !== -1) out = out.slice(0, close + 4) + viaDiv + out.slice(close + 4);
+    }
+  } else if (out.indexOf('artimg') === -1) {
     const block = artBlock(art, alt, dark);
     const h1 = out.search(/<h1[\s>]/i);
     if (h1 !== -1) {
