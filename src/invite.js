@@ -214,6 +214,8 @@ body{margin:0;font-family:Tajawal,system-ui,sans-serif;color:#2f2a2a;background:
 .voice b{font-size:15px;color:#3a2b2b}
 .voice audio{width:100%;margin-top:8px}
 .voice .hint{font-size:12px;color:#8d7b74;line-height:1.6;margin-top:4px}
+.ref{margin-top:14px;border-top:1px solid #e6dad3;padding-top:12px;font-size:12px;color:#8d7b74;line-height:1.7}
+.ref input{width:100%;margin-top:6px;padding:9px;border:1px dashed #d9c8c0;border-radius:8px;background:#fff;font-size:11px;color:#5a4a44;font-family:inherit}
 .rsvp h2{font-family:Amiri,serif;font-size:20px;margin:0 0 4px}
 .lede{font-size:13px;color:#6b5d58;margin:0 0 6px}
 .ok{background:#eef7f1;border:1px solid #cfe6d8;color:#225f45;border-radius:14px;padding:11px;font-size:13.5px;margin:10px 0}
@@ -239,6 +241,7 @@ function shell(title, inner) {
 function guestDoc(view, g, opts) {
   const o = opts || {};
   const spec = TPL.templateFor(view.template, view.occasion);  const token = g.token || '';
+  const refCode = (normAr(g.name).replace(/\s+/g, '-').slice(0, 24)) || 'guest';
   const cal = g.event_date
     ? `https://calendar.google.com/calendar/render?${new URLSearchParams({
       action: 'TEMPLATE',
@@ -291,7 +294,10 @@ function guestDoc(view, g, opts) {
     <input name="text" maxlength="140" placeholder="بارك الله لكم وبارك عليكم" required>
     <button class="btn green" type="submit">أرسل التهنئة</button>
   </form>`}
-  <div class="note">هذه صفحتك الخاصة — ردك ما يشوفه غير صاحب المناسبة، وباقي الضيوف ما يشوفون ردك ولا اسمك.</div>`;
+  <div class="note">هذه صفحتك الخاصة — ردك ما يشوفه غير صاحب المناسبة، وباقي الضيوف ما يشوفون ردك ولا اسمك.</div>
+  ${o.preview ? '' : `<div class="ref">ادعُ غيرك للفرح — الرابط منك:<br>
+    <input readonly value="${H(PUBLIC_BASE + '/r/' + token + '?ref=' + refCode)}">
+  </div>`}`;
 
   const head = `<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${H(view.occasion_name)} — ${o.preview ? 'معاينة' : 'دعوة خاصة'}</title>
@@ -493,9 +499,14 @@ router.post('/api/invite/preview', auth.requireAuth, asyncRoute(async (req, res)
     guest_name: cleanText(body.guest_name, 60) || (first && first.name) || 'ضيفنا العزيز',
   };
   const spec = TPL.templateFor(view.template, nb.occasion);
-  const html = guestDoc(view, {
-    name: view.guest_name, status: 'pending', headcount: 1, token: '', event_date: nb.event_date,
-  }, { preview: true, relativeFonts: true });
+  const thanksPreview = Boolean(body.thanks);
+  const html = guestDoc(
+    thanksPreview ? { ...view, occasion_name: 'شكراً لحضوركم', welcome: design.thanks_text || 'شكراً لحضورك ومشاركتنا الفرح — دعاؤكم وسام لنا.' } : view,
+    {
+      name: view.guest_name, status: 'pending', headcount: 1, token: '', event_date: nb.event_date,
+    },
+    { preview: true, relativeFonts: true, thanks: thanksPreview, thanksText: design.thanks_text || 'شكراً لحضورك ومشاركتنا الفرح — دعاؤكم وسام لنا.' }
+  );
   res.json({
     html,
     template: spec.key,
@@ -549,6 +560,7 @@ router.get('/r/:token', pageLimiter, asyncRoute(async (req, res) => {
       '<p class="note">تأكد من الرابط اللي وصلك في واتساب، أو اطلب من صاحب المناسبة يرسله لك من جديد.</p>'));
   }
   const nb = { ...g, id: g.notebook_id };
+  await recordRef(g.id, req.query.ref);
   const design = await designOf(g.notebook_id);
   const inv = (await inviteSettings(nb)).settings;
   const view = viewOf(nb, inv, design, g.name);
@@ -690,6 +702,76 @@ router.post('/api/invite/wishes/:id/hide', auth.requireAuth, asyncRoute(async (r
   await db.query('UPDATE invite_wish SET hidden = $1 WHERE id = $2', [hidden, id]);
   res.json({ ok: true, id, hidden });
 }));
+
+/* ─────────────────────── حضور بالاسم + مطابع + إحالة ─────────────────────── */
+
+/** تطبيع عربي: همزات، تاء مربوطة، ألف مقصورة، تشكيل، مسافات. */
+function normAr(s) {
+  return String(s || '')
+    .replace(/[\u064B-\u0652\u0670\u0640]/g, '')
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ى/g, 'ي')
+    .replace(/ة/g, 'ه')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+/* GET /api/invite/checkin?q=… — بحث بالاسم داخل ضيوف دفترك. */
+router.get('/api/invite/checkin', auth.requireAuth, asyncRoute(async (req, res) => {
+  const nb = await loadNotebook(req.user.id);
+  if (!nb) return fail(res, 404, 'ما قدرنا نفتح دفترك');
+  const q = normAr(req.query.q || '');
+  const rows = await db.all(
+    `SELECT id, name, status, headcount, attended_at FROM guests
+      WHERE notebook_id = $1 ORDER BY attended_at NULLS LAST, name LIMIT 800`,
+    [nb.id]
+  );
+  const items = rows
+    .filter((r) => !q || normAr(r.name).indexOf(q) !== -1)
+    .slice(0, 60)
+    .map((r) => ({
+      id: r.id, name: r.name, status: r.status, headcount: Number(r.headcount || 1),
+      attended: Boolean(r.attended_at), attended_at: stamp(r.attended_at),
+    }));
+  const total = rows.length;
+  const attended = rows.filter((r) => r.attended_at).length;
+  res.json({ total, attended, items });
+}));
+
+/* POST /api/invite/checkin/:id — تسجيل/إلغاء حضور ضيف بالاسم. */
+router.post('/api/invite/checkin/:id', auth.requireAuth, asyncRoute(async (req, res) => {
+  const nb = await loadNotebook(req.user.id);
+  if (!nb) return fail(res, 404, 'ما قدرنا نفتح دفترك');
+  const id = Number(req.params.id);
+  const row = await db.get('SELECT id, attended_at FROM guests WHERE id = $1 AND notebook_id = $2', [id, nb.id]);
+  if (!row) return fail(res, 404, 'الضيف غير موجود');
+  const on = req.body && req.body.attended !== undefined ? Boolean(req.body.attended) : !row.attended_at;
+  await db.query('UPDATE guests SET attended_at = $1 WHERE id = $2', [on ? new Date() : null, id]);
+  res.json({ ok: true, id, attended: on });
+}));
+
+/* GET /api/invite/print-shops — مطابع شريكة (بلا دفع داخل التطبيق). */
+router.get('/api/invite/print-shops', auth.requireAuth, asyncRoute(async (req, res) => {
+  const rows = await db.all(
+    'SELECT id, name, area, phone, note FROM print_shop WHERE active ORDER BY id LIMIT 30'
+  ).catch(() => []);
+  res.json({
+    shops: rows,
+    share_note: 'التطبيق يأخذ حصة من كل طلب يمر عبره — الدفع عند المطبعة، ما فيه دفع داخل التطبيق.',
+    spec: 'A5 (148×210 مم) أو A6 — ورق 300 جرام، وجهين، وهامش قصّ 3 مم.',
+  });
+}));
+
+/* سطر الإحالة: يُسجَّل مرة واحدة عند أول فتح للرابط. */
+async function recordRef(guestId, ref) {
+  const code = cleanText(ref, 24);
+  if (!code || !guestId) return;
+  await db.query(
+    "UPDATE guests SET referred_by = $1 WHERE id = $2 AND (referred_by IS NULL OR referred_by = '')",
+    [code, guestId]
+  ).catch(() => {});
+}
 
 /* ─────────────────────── الطباعة A5 / A6 ─────────────────────── */
 
