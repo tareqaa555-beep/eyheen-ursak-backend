@@ -575,6 +575,24 @@ router.delete('/api/notebook/items/:id', auth.requireAuth, asyncRoute(async (req
   res.json({ ok: true, notebook: notebookJson(loaded.nb, loaded.items) });
 }));
 
+/* DELETE /api/quotes/:id — العميل يحذف طلب عرض سعر ما عاد يبيه (بلا عروض سارية). */
+router.delete('/api/quotes/:id', auth.requireAuth, asyncRoute(async (req, res) => {
+  const id = toInt(req.params.id);
+  if (!id) return fail(res, 400, 'رقم الطلب غير صحيح');
+  const request = await db.get('SELECT id, customer_id, status FROM quote_requests WHERE id = $1', [id]);
+  if (!request) return fail(res, 404, 'الطلب غير موجود');
+  if (request.customer_id !== req.user.id) return fail(res, 403, 'هذا الطلب مو لك');
+  const live = await db.get(
+    `SELECT count(*)::int AS n FROM quotes q JOIN halls h ON h.id = q.hall_id
+      WHERE q.request_id = $1 AND q.status IN ('offered', 'accepted')`,
+    [id]
+  );
+  if (Number(live.n) > 0) return fail(res, 409, 'فيه عرض سعر ساري على هذا الطلب — قرّره أو اتركه');
+  await db.query('DELETE FROM quotes WHERE request_id = $1', [id]);
+  await db.query('DELETE FROM quote_requests WHERE id = $1', [id]);
+  res.json({ ok: true, message: 'انحذف طلب عرض السعر' });
+}));
+
 /* ═════════════════════════ ٦) حاسبة مناسبتك ═════════════════════════ */
 
 let priceCache = { at: 0, data: null };
