@@ -1031,7 +1031,8 @@ router.get('/c/:slug', pageLimiter, asyncRoute(async (req, res) => {
   const where = [place, nb.card_show_place ? nb.hall_area : '', nb.card_show_place ? nb.hall_city : ''].filter(Boolean).join(' · ');
   const when = nb.event_date ? dateAr(nb.event_date) : 'التاريخ يُعلن قريباً';
   const timeText = nb.card_time_text || (nb.slot ? SLOT_AR[nb.slot] : '');
-  const cal = nb.event_date ? calendarUrl(`${nb.title} — ${nb.occasion}`, nb.event_date, nb.card_message || '', where) : null;
+  const eventIso = isoOf(nb.event_date);
+  const cal = eventIso ? calendarUrl(`${nb.title} — ${nb.occasion}`, eventIso, nb.card_message || '', where) : null;
   const map = where ? mapUrl(where) : null;
 
   renderPage(res, {
@@ -1062,14 +1063,15 @@ async function expireAnnouncements() {
 
 function announcementJson(a) {
   const today = adenToday();
-  const daysLeft = a.event_date ? daysBetween(today, String(a.event_date).slice(0, 10)) : null;
+  const iso = isoOf(a.event_date);
+  const daysLeft = iso ? daysBetween(today, iso) : null;
   return {
     id: a.id,
     slug: a.slug,
     headline: a.headline,
     message: a.message || '',
     occasion: a.occasion,
-    event_date: a.event_date,
+    event_date: isoOf(a.event_date),
     venue_text: a.venue_text || '',
     city: a.city || '',
     status: a.status,
