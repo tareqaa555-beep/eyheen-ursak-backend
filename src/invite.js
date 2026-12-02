@@ -183,6 +183,10 @@ function baseCss() {
 body{margin:0;font-family:Tajawal,system-ui,sans-serif;color:#2f2a2a;background:#fdf6f2;line-height:1.7}
 .sheet{max-width:430px;margin:0 auto;background:#fdf6f2;min-height:100vh;box-shadow:0 0 40px rgba(0,0,0,.12)}
 .rsvp{padding:18px 16px 28px}
+.wish{margin-top:16px;border-top:1px solid #e6dad3;padding-top:14px;display:flex;flex-direction:column;gap:8px}
+.wish b{font-size:15px;color:#3a2b2b}
+.wish .hint{font-size:12px;color:#8d7b74;line-height:1.6}
+.wish input{padding:11px 12px;border-radius:10px;border:1px solid #e0d2cb;background:#fff;color:#2f2a2a;font-family:inherit;font-size:14px;width:100%}
 .rsvp h2{font-family:Amiri,serif;font-size:20px;margin:0 0 4px}
 .lede{font-size:13px;color:#6b5d58;margin:0 0 6px}
 .ok{background:#eef7f1;border:1px solid #cfe6d8;color:#225f45;border-radius:14px;padding:11px;font-size:13.5px;margin:10px 0}
@@ -231,10 +235,19 @@ function guestDoc(view, g, opts) {
   <h2>أهلاً ${H(g.name)}</h2>
   <div class="lede">${H(view.welcome || 'تشرّفنا بدعوتك — أكّد حضورك من هنا في ثانية.')}</div>
   ${o.saved ? '<div class="ok">تم تسجيل ردك، وصاحب المناسبة يشوفه.</div>' : ''}
+  ${o.wished ? '<div class="ok">وصلت تهنئتك — يشوفها صاحب المناسبة، وما تظهر لأحد إلا بموافقته.</div>' : ''}
   ${statusBanner}
   ${headcount}
   ${o.preview ? `<div>${buttons}</div>` : `<form method="post" action="/r/${H(token)}">${buttons}</form>`}
   ${cal ? `<a class="btn line" href="${H(cal)}" target="_blank" rel="noopener">أضف الموعد لتقويمي</a>` : ''}
+  ${o.preview ? '' : `<form class="wish" method="post" action="/api/invite/wish">
+    <input type="hidden" name="token" value="${H(token)}">
+    <b>بارك للمناسبة</b>
+    <div class="hint">سطر واحد يوصل لصاحب المناسبة — بلا رقم وبلا تسجيل. ما يظهر لأحد إلا لو سمح.</div>
+    <input name="name" maxlength="40" placeholder="اسمك" value="${H(g.name || '')}">
+    <input name="text" maxlength="140" placeholder="بارك الله لكم وبارك عليكم" required>
+    <button class="btn green" type="submit">أرسل التهنئة</button>
+  </form>`}
   <div class="note">هذه صفحتك الخاصة — ردك ما يشوفه غير صاحب المناسبة، وباقي الضيوف ما يشوفون ردك ولا اسمك.</div>`;
 
   const head = `<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -490,12 +503,61 @@ router.get('/r/:token', pageLimiter, asyncRoute(async (req, res) => {
   const design = await designOf(g.notebook_id);
   const inv = (await inviteSettings(nb)).settings;
   const view = viewOf(nb, inv, design, g.name);
-  const html = guestDoc(view, g, { saved: String(req.query.saved || '') === '1', artworkUrl: await artworkUrlFor(g.notebook_id) });
+  const html = guestDoc(view, g, {
+    saved: String(req.query.saved || '') === '1',
+    wished: String(req.query.wished || '') === '1',
+    artworkUrl: await artworkUrlFor(g.notebook_id),
+  });
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Content-Security-Policy',
     `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; font-src ${FRONTEND_BASE}; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`);
   res.send(html);
+}));
+
+/* ─────────────────────── دفتر التهاني ───────────────────────
+ * نموذج HTML عادي (بلا جافاسكربت) حتى يظل يشتغل على أي شبكة وأي متصفح.
+ */
+const formParser = express.urlencoded({ extended: false, limit: '8kb' });
+
+router.post('/api/invite/wish', pageLimiter, formParser, asyncRoute(async (req, res) => {
+  const token = String((req.body || {}).token || '').slice(0, 60);
+  const g = await guestByToken(token);
+  if (!g) return res.redirect(303, '/');
+  const name = cleanText((req.body || {}).name, 40) || g.name || 'ضيف';
+  const text = cleanText((req.body || {}).text, 140);
+  if (text) {
+    await db.query(
+      'INSERT INTO invite_wish (notebook_id, guest_id, name, text) VALUES ($1,$2,$3,$4)',
+      [g.notebook_id, g.id, name, text]
+    );
+  }
+  res.redirect(303, `/r/${encodeURIComponent(token)}?wished=${text ? 1 : 0}`);
+}));
+
+router.get('/api/invite/wishes', auth.requireAuth, asyncRoute(async (req, res) => {
+  const nb = await loadNotebook(req.user.id);
+  if (!nb) return fail(res, 404, 'ما قدرنا نفتح دفترك');
+  const rows = await db.all(
+    'SELECT id, name, text, hidden, created_at FROM invite_wish WHERE notebook_id = $1 ORDER BY created_at DESC LIMIT 200',
+    [nb.id]
+  );
+  res.json({
+    total: rows.length,
+    shown: rows.filter((r) => !r.hidden).length,
+    items: rows.map((r) => ({ id: r.id, name: r.name, text: r.text, hidden: r.hidden, at: stamp(r.created_at) })),
+  });
+}));
+
+router.post('/api/invite/wishes/:id/hide', auth.requireAuth, asyncRoute(async (req, res) => {
+  const nb = await loadNotebook(req.user.id);
+  if (!nb) return fail(res, 404, 'ما قدرنا نفتح دفترك');
+  const id = Number(req.params.id);
+  const row = await db.get('SELECT id, hidden FROM invite_wish WHERE id = $1 AND notebook_id = $2', [id, nb.id]);
+  if (!row) return fail(res, 404, 'التهنئة غير موجودة');
+  const hidden = !row.hidden;
+  await db.query('UPDATE invite_wish SET hidden = $1 WHERE id = $2', [hidden, id]);
+  res.json({ ok: true, id, hidden });
 }));
 
 /* ─────────────────────── الطباعة A5 / A6 ─────────────────────── */
