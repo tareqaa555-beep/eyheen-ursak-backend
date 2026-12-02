@@ -376,24 +376,27 @@ router.delete('/api/invitation/artwork', auth.requireAuth, asyncRoute(async (req
 
 const ART_CSS = `
 .artwrap{margin:0 0 12px}
-.artlink{display:block;border-radius:16px;overflow:hidden;background:#fff8f4;border:1px solid #f0e2dd;text-decoration:none}
-.artimg{display:block;width:100%;height:auto;max-width:none;border:0;margin:0}
-.artvia{font-size:10.5px;color:#9b8d88;text-align:center;margin:7px 0 2px;letter-spacing:.2px}
+.artlink{display:block;text-decoration:none}
+.artimg{display:block;width:100%;height:auto;max-width:100%;border:0;margin:0}
+.artvia{font-size:10.5px;color:#8a7a74;text-align:center;margin:6px 0 10px;letter-spacing:.2px}
 `;
 
 /**
  * كتلة الصورة: عرض كامل، نسبة محفوظة (height:auto)، بلا قصّ ولا شعار فوقها.
+ * الستايلات داخلية حتى لا يعتمد الشكل على CSS الصفحة (كل قالب يغيّر قواعده).
  * اللمس يفتح الصورة في عارض المتصفح نفسه — وهناك التكبير باللمس متاح طبيعياً.
  */
-function artBlock(art, alt) {
+function artBlock(art, alt, dark) {
   if (!art) return '';
   const src = H(art.url);
+  const viaColor = dark ? '#e7d2c2' : '#8a7a74';
   return (
-    `<div class="artwrap">` +
-    `<a class="artlink" href="${src}" target="_blank" rel="noopener" aria-label="افتح الدعوة بحجم كامل">` +
-    `<img class="artimg" src="${src}" alt="${H(alt)}" loading="eager" decoding="async">` +
+    `<div class="artwrap" style="margin:0 0 12px">` +
+    `<a class="artlink" href="${src}" target="_blank" rel="noopener" aria-label="افتح الدعوة بحجم كامل" style="display:block;text-decoration:none">` +
+    `<img class="artimg" src="${src}" alt="${H(alt)}" loading="eager" decoding="async"` +
+    ` style="display:block;width:100%;height:auto;max-width:100%;border:0;margin:0">` +
     `</a>` +
-    `<div class="artvia">via مناسباتك</div>` +
+    `<div class="artvia" style="font-size:10.5px;color:${viaColor};text-align:center;margin:6px 0 10px;letter-spacing:.2px">via مناسباتك</div>` +
     `</div>`
   );
 }
@@ -422,15 +425,28 @@ async function pageArtwork(kind, key) {
   return { notebook_id: row.notebook_id, name: null, optIn: Boolean(row.art_show_in_announcement) };
 }
 
-/** يضيف الصورة للصفحة قبل أول عنوان — ولو تغيّر القالب ما يكسرها. */
+/**
+ * يضيف الصورة في أعلى الصفحة — قبل أول عنوان إن وُجد، وإلا مباشرة بعد <body>.
+ * كذا يشتغل مع أي قالب (القديم بكرت وعنوان، والجديد بورقة دعوة بلا عنوان)
+ * ولا يعتمد على أسماء كلاسات تتغيّر.
+ */
 function decorate(html, art, opt) {
-  if (!html || html.indexOf('<div class="card">') === -1) return html;
+  if (!html || typeof html !== 'string' || !art) return html;
   const alt = opt && opt.name ? `دعوة ${opt.name}` : 'دعوة المناسبة';
+  const dark = html.indexOf('class="inv ') !== -1 || html.indexOf('class="inv"') !== -1;
   let out = html;
   if (out.indexOf('artimg') === -1) {
-    const idx = out.indexOf('<h1');
-    if (idx === -1) return html;
-    out = out.slice(0, idx) + artBlock(art, alt) + out.slice(idx);
+    const block = artBlock(art, alt, dark);
+    const h1 = out.search(/<h1[\s>]/i);
+    if (h1 !== -1) {
+      out = out.slice(0, h1) + block + out.slice(h1);
+    } else {
+      const body = out.search(/<body[^>]*>/i);
+      if (body === -1) return html;
+      const tag = out.slice(body).match(/^<body[^>]*>/i)[0];
+      const at = body + tag.length;
+      out = out.slice(0, at) + block + out.slice(at);
+    }
     out = out.replace('</head>', `<style>${ART_CSS}</style></head>`);
   }
   // معاينة المشاركة (واتساب) تكون تصميم العميل نفسه — بلا شعارات مضافة عليه.
