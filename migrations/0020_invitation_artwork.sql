@@ -8,7 +8,7 @@
 -- والاستبدال يحذف الصف القديم ويكتب صفاً جديداً (معرّف جديد ⇒ رابط جديد بلا كاش قديم).
 
 -- القيد القديم على النوع: نُسقط كل قيد يذكر kind (اسمه قد يختلف بين نسخ القاعدة) ثم نضع قيدنا.
-DO $
+DO $$
 DECLARE c record;
 BEGIN
   FOR c IN
@@ -17,7 +17,7 @@ BEGIN
   LOOP
     EXECUTE format('ALTER TABLE photos DROP CONSTRAINT %I', c.conname);
   END LOOP;
-END $;
+END $$;
 
 ALTER TABLE photos DROP CONSTRAINT IF EXISTS photos_kind_check;
 ALTER TABLE photos ADD CONSTRAINT photos_kind_check
