@@ -745,6 +745,7 @@ function guestJson(g, nb) {
     note: g.note || '',
     replied_at: stamp(g.replied_at),
     rsvp_url: rsvp,
+    message,
     wa_link: waLink(g.phone, message),
   };
 }
