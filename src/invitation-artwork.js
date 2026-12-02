@@ -339,7 +339,7 @@ router.post(
     const artwork = await artworkFor(nb.id);
     return res.status(201).json({
       artwork,
-      message: `رفعنا دعوتك (${kb(img.bytes)} كيلوبايت) — صارت تظهر فوق رابط كل ضيف`,
+      message: `رفعنا دعوتك (${kb(img.bytes && img.bytes.length)} كيلوبايت) — صارت تظهر فوق رابط كل ضيف`,
     });
   })
 );
@@ -450,7 +450,9 @@ function decorate(html, art, opt) {
     out = out.replace('</head>', `<style>${ART_CSS}</style></head>`);
   }
   // معاينة المشاركة (واتساب) تكون تصميم العميل نفسه — بلا شعارات مضافة عليه.
-  const ogTag = `<meta property="og:image" content="${H(art.url)}">`;
+  // الرابط لازم مطلق: قارئات المعاينة ما تعرف الصفحة النسبية.
+  const absUrl = /^https?:/i.test(art.url) ? art.url : `${opt && opt.base ? opt.base : ''}${art.url}`;
+  const ogTag = `<meta property="og:image" content="${H(absUrl)}">`;
   if (/<meta property="og:image"[^>]*>/.test(out)) out = out.replace(/<meta property="og:image"[^>]*>/, ogTag);
   else out = out.replace('</head>', `${ogTag}</head>`);
   return out;
@@ -473,6 +475,7 @@ router.use(
 
     const ctx = await pageArtwork(m[1], key);
     if (!ctx || !ctx.optIn) return next();
+    ctx.base = `${req.protocol}://${req.get('host')}`;
     const art = await artworkFor(ctx.notebook_id);
     if (!art) return next();
 
