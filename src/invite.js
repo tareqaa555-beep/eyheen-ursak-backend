@@ -120,11 +120,30 @@ async function designOf(notebookId) {
     tickets: row ? Boolean(row.tickets) : false,
     photo_url: ph ? `${PUBLIC_BASE}/api/invite/photo/${notebookId}?v=${Date.parse(ph.updated_at) || 0}` : '',
     has_photo: Boolean(ph),
+    thanks_enabled: row ? Boolean(row.thanks_enabled) : true,
+    thanks_text: row ? String(row.thanks_text || '') : '',
+    thanks_views: row ? Number(row.thanks_views || 0) : 0,
     voice_url: vo ? `${PUBLIC_BASE}/api/invite/voice/${notebookId}?v=${Date.parse(vo.updated_at) || 0}` : '',
     voice_secs: vo ? Number(vo.secs || 0) : 0,
     has_voice: Boolean(vo),
     updated_at: row ? stamp(row.updated_at) : null,
   };
+}
+
+/** هل مضى يوم المناسبة؟ (بتوقيت صنعاء/عدن) */
+function afterEventDay(eventDate) {
+  if (!eventDate) return false;
+  const iso = String(eventDate).slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return false;
+  let today = '';
+  try {
+    today = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Aden', year: 'numeric', month: '2-digit', day: '2-digit',
+    }).format(new Date());
+  } catch (e) {
+    today = new Date().toISOString().slice(0, 10);
+  }
+  return iso < today;
 }
 
 /** بيانات الدعوة (اسم المناسبة، التاريخ، الوقت، المكان، الترحيب) + الافتراضي. */
@@ -239,7 +258,18 @@ function guestDoc(view, g, opts) {
   const buttons = `<button class="btn green" type="submit" name="action" value="yes"${o.preview ? ' disabled' : ''}>✓ جايك بإذن الله</button>
     <button class="btn ghost" type="submit" name="action" value="no"${o.preview ? ' disabled' : ''}>ما أقدر أوصل</button>`;
 
-  const rsvpInner = `
+  const rsvpInner = o.thanks ? `
+  <h2>شكراً ${H(g.name)}</h2>
+  <div class="lede">${H(o.thanksText || '')}</div>
+  ${o.preview ? '' : `<form class="wish" method="post" action="/api/invite/wish">
+    <input type="hidden" name="token" value="${H(token)}">
+    <b>كلمة أخيرة</b>
+    <div class="hint">اكتب سطراً لصاحب المناسبة — يشوفه هو بس.</div>
+    <input name="name" maxlength="40" placeholder="اسمك" value="${H(g.name || '')}">
+    <input name="text" maxlength="140" placeholder="شكراً لكم على الكرم" required>
+    <button class="btn green" type="submit">أرسل</button>
+  </form>`}
+  <div class="note">انتهت المناسبة — هذي الصفحة بقيت ذكرى.</div>` : `
   <h2>أهلاً ${H(g.name)}</h2>
   <div class="lede">${H(view.welcome || 'تشرّفنا بدعوتك — أكّد حضورك من هنا في ثانية.')}</div>
   ${o.saved ? '<div class="ok">تم تسجيل ردك، وصاحب المناسبة يشوفه.</div>' : ''}
@@ -341,18 +371,24 @@ async function saveDesign(req, res) {
     if (!['auto', 'full', 'short', 'none'].includes(v)) return fail(res, 400, 'اختيار آية غير معروف');
     verse = v;
   }
+  const thanksEnabled = body.thanks_enabled === undefined ? (cur.thanks_enabled !== false) : Boolean(body.thanks_enabled);
+  const thanksText = body.thanks_text === undefined
+    ? String(cur.thanks_text || '')
+    : (cleanText(body.thanks_text, 160) || '');
 
   await db.query(
-    `INSERT INTO invite_design (notebook_id, template, palette, verse, reminders_enabled, tickets)
-     VALUES ($1,$2,$3,$4,$5,$6)
+    `INSERT INTO invite_design (notebook_id, template, palette, verse, thanks_enabled, thanks_text, reminders_enabled, tickets)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
      ON CONFLICT (notebook_id) DO UPDATE SET
        template = EXCLUDED.template,
        palette = EXCLUDED.palette,
        verse = EXCLUDED.verse,
+       thanks_enabled = EXCLUDED.thanks_enabled,
+       thanks_text = EXCLUDED.thanks_text,
        reminders_enabled = EXCLUDED.reminders_enabled,
        tickets = EXCLUDED.tickets,
        updated_at = now()`,
-    [nb.id, template, palette, verse, reminders, tickets]
+    [nb.id, template, palette, verse, thanksEnabled, thanksText, reminders, tickets]
   );
   const design = await designOf(nb.id);
   const applied = TPL.templateFor(design.template, nb.occasion);
@@ -516,9 +552,26 @@ router.get('/r/:token', pageLimiter, asyncRoute(async (req, res) => {
   const design = await designOf(g.notebook_id);
   const inv = (await inviteSettings(nb)).settings;
   const view = viewOf(nb, inv, design, g.name);
-  const html = guestDoc(view, g, {
+
+  // بعد يوم المناسبة تتحوّل الدعوة نفسها إلى صفحة شكر (اختياري، افتراضياً مفعّلة).
+  const thanksMode = design.thanks_enabled && afterEventDay(g.event_date);
+  const thanksText = design.thanks_text || 'شكراً لحضورك ومشاركتنا الفرح — دعاؤكم وسام لنا.';
+  if (thanksMode) {
+    await db.query(
+      `INSERT INTO invite_design (notebook_id, thanks_views) VALUES ($1, 1)
+       ON CONFLICT (notebook_id) DO UPDATE SET thanks_views = invite_design.thanks_views + 1`,
+      [g.notebook_id]
+    ).catch(() => {});
+  }
+  const pageView = thanksMode
+    ? { ...view, occasion_name: 'شكراً لحضوركم', welcome: thanksText }
+    : view;
+
+  const html = guestDoc(pageView, g, {
     saved: String(req.query.saved || '') === '1',
     wished: String(req.query.wished || '') === '1',
+    thanks: thanksMode,
+    thanksText,
     voiceUrl: design.voice_url || '',
     voiceSecs: design.voice_secs || 0,
     artworkUrl: await artworkUrlFor(g.notebook_id),
