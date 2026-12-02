@@ -58,7 +58,7 @@ app.use((_req, res, next) => {
   next();
 });
 
-app.use(cors({ origin: '*', methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'] }));
+app.use(cors({ origin: '*', methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'] }));
 app.use(express.json({ limit: '12mb' }));  // رفع الصور base64 من الجوال يحتاج مساحة أكبر من 256KB
 
 /* ─────────────────────────── أدوات مساعدة ─────────────────────────── */
