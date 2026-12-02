@@ -296,9 +296,11 @@
     var photoBlock = photo
       ? `<div class="inv-photo inv-photo-${shape}"><img src="${esc(photo)}" alt=""></div>`
       : '';
-    var verseBlock = verse
-      ? `<div class="inv-verse" dir="rtl">${esc(verse)}</div>`
-      : '';
+    var verseBlock = view.verse_image
+      ? `<div class="inv-verse-img"><img src="${esc(view.verse_image)}" alt="آية كريمة"></div>`
+      : (verse
+        ? `<div class="inv-verse" dir="rtl">${esc(verse)}</div>`
+        : '');
 
     var inner =
       `<div class="inv-sheet">` +
@@ -355,6 +357,9 @@
 .inv-photo-circle{border-radius:50%;overflow:hidden}
 .inv-photo-arch{border-radius:50% 50% calc(var(--u)*1) calc(var(--u)*1)/42% 42% calc(var(--u)*1) calc(var(--u)*1);overflow:hidden}
 .inv-photo-frame{border-radius:calc(var(--u)*.6);overflow:hidden}
+.inv-verse-img{position:relative;z-index:2;width:100%;max-width:calc(var(--u)*78);margin:calc(var(--u)*.8) auto calc(var(--u)*1.2);
+  display:flex;align-items:center;justify-content:center;min-height:calc(var(--u)*11)}
+.inv-verse-img img{display:block;max-width:100%;max-height:calc(var(--u)*17);width:auto;height:auto;object-fit:contain}
 .inv-verse{position:relative;z-index:2;font-family:'Amiri Quran',Amiri,serif;font-size:calc(var(--u)*3.05);line-height:2.05;
   color:var(--ink);background:var(--verse-bg);border:1px solid var(--rule);border-radius:calc(var(--u)*.8);
   padding:calc(var(--u)*2) calc(var(--u)*2.2);max-width:calc(var(--u)*80);margin:calc(var(--u)*.5) 0;
