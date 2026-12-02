@@ -112,6 +112,7 @@ async function designOf(notebookId) {
   const row = await db.get('SELECT * FROM invite_design WHERE notebook_id = $1', [notebookId]);
   const ph = await db.get('SELECT updated_at FROM invite_photo WHERE notebook_id = $1', [notebookId]);
   const vo = await db.get('SELECT updated_at, secs FROM invite_voice WHERE notebook_id = $1', [notebookId]);
+  const vi = await db.get('SELECT updated_at FROM invite_verse_image WHERE notebook_id = $1', [notebookId]).catch(() => null);
   return {
     template: row ? row.template : 'auto',
     palette: row && row.palette ? row.palette : 'original',
@@ -126,6 +127,8 @@ async function designOf(notebookId) {
     voice_url: vo ? `${PUBLIC_BASE}/api/invite/voice/${notebookId}?v=${Date.parse(vo.updated_at) || 0}` : '',
     voice_secs: vo ? Number(vo.secs || 0) : 0,
     has_voice: Boolean(vo),
+    verse_image_url: vi ? `${PUBLIC_BASE}/api/invite/verse-image/${notebookId}?v=${Date.parse(vi.updated_at) || 0}` : '',
+    has_verse_image: Boolean(vi),
     updated_at: row ? stamp(row.updated_at) : null,
   };
 }
@@ -178,6 +181,7 @@ function viewOf(nb, inv, design, guestName) {
     template: design.template,
     palette: design.palette || 'original',
     verse: design.verse || 'auto',
+    verse_image: design.verse_image_url || '',
     photo_url: design.photo_url || '',
     occasion: nb.occasion,
     occasion_name: inv.occasion_name,
@@ -595,6 +599,48 @@ router.get('/r/:token', pageLimiter, asyncRoute(async (req, res) => {
   res.setHeader('Content-Security-Policy',
     `default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; font-src ${FRONTEND_BASE}; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`);
   res.send(html);
+}));
+
+/* ─────────────────────── صورة الآية (خط الثلث) ─────────────────────── */
+const VERSE_IMG_MAX = 300 * 1024;
+
+router.post('/api/invite/verse-image', auth.requireAuth, asyncRoute(async (req, res) => {
+  const nb = await loadNotebook(req.user.id);
+  if (!nb) return fail(res, 404, 'ما قدرنا نفتح دفترك');
+  const raw = String((req.body || {}).data || '');
+  const m = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/i.exec(raw);
+  if (!m) return fail(res, 400, 'أرسل صورة المخطوطة (PNG أو JPG)');
+  const bytes = Buffer.from(m[2], 'base64');
+  if (!bytes.length) return fail(res, 400, 'الصورة فاضية');
+  if (bytes.length > VERSE_IMG_MAX) return fail(res, 413, 'الصورة أكبر من ٣٠٠ كيلوبايت بعد المعالجة');
+  const mime = 'image/' + (m[1].toLowerCase() === 'jpg' ? 'jpeg' : m[1].toLowerCase());
+  const w = Math.max(0, Math.min(4000, Number((req.body || {}).width) || 0));
+  const h = Math.max(0, Math.min(4000, Number((req.body || {}).height) || 0));
+  await db.query(
+    `INSERT INTO invite_verse_image (notebook_id, mime, bytes, width, height, updated_at) VALUES ($1,$2,$3,$4,$5,now())
+     ON CONFLICT (notebook_id) DO UPDATE SET mime=EXCLUDED.mime, bytes=EXCLUDED.bytes, width=EXCLUDED.width, height=EXCLUDED.height, updated_at=now()`,
+    [nb.id, mime, bytes, w, h]
+  );
+  const design = await designOf(nb.id);
+  res.json({ ok: true, design, bytes: bytes.length, message: 'انحفظت صورة الآية — تظهر أعلى الكرت' });
+}));
+
+router.delete('/api/invite/verse-image', auth.requireAuth, asyncRoute(async (req, res) => {
+  const nb = await loadNotebook(req.user.id);
+  if (!nb) return fail(res, 404, 'ما قدرنا نفتح دفترك');
+  await db.query('DELETE FROM invite_verse_image WHERE notebook_id = $1', [nb.id]);
+  res.json({ ok: true, has_verse_image: false, message: 'رجعت الآية المكتوبة' });
+}));
+
+router.get('/api/invite/verse-image/:notebook', asyncRoute(async (req, res) => {
+  const id = Number(req.params.notebook);
+  if (!Number.isFinite(id) || id <= 0) return res.status(404).end();
+  const row = await db.get('SELECT mime, bytes FROM invite_verse_image WHERE notebook_id = $1', [id]).catch(() => null);
+  if (!row || !row.bytes) return res.status(404).end();
+  res.set('Content-Type', row.mime || 'image/png');
+  res.set('Cache-Control', 'public, max-age=86400');
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.end(row.bytes);
 }));
 
 /* ─────────────────────── الرسالة الصوتية ─────────────────────── */
