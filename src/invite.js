@@ -316,7 +316,7 @@ function guestDoc(view, g, opts) {
 <meta name="twitter:card" content="summary">`);
 
   // دعوة رفعها صاحب المناسبة بنفسه (صورة مطبوعة) تسبق القالب المصمّم.
-  const cover = o.artworkUrl
+  const cover = (o.artworkUrl && !view.verse_image)
     ? `<div style="background:#20171a"><a href="${H(o.artworkUrl)}" target="_blank" rel="noopener"><img src="${H(o.artworkUrl)}" alt="دعوة ${H(view.occasion_name)}" style="display:block;width:100%;height:auto;border:0"></a></div>`
     : TPL.html(view, { unit: 3.9 });
 
