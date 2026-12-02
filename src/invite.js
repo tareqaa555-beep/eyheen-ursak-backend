@@ -384,6 +384,12 @@ async function saveDesign(req, res) {
     verse = v;
   }
   const thanksEnabled = body.thanks_enabled === undefined ? (cur.thanks_enabled !== false) : Boolean(body.thanks_enabled);
+  // تغيير تاريخ المناسبة من الاستوديو (يفتح/يقفل صفحة الشكر)
+  if (body.event_date !== undefined) {
+    const d = String(body.event_date || '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return fail(res, 400, 'التاريخ غير صحيح');
+    await db.query('UPDATE notebooks SET event_date = $1 WHERE id = $2', [d, nb.id]);
+  }
   const thanksText = body.thanks_text === undefined
     ? String(cur.thanks_text || '')
     : (cleanText(body.thanks_text, 160) || '');
