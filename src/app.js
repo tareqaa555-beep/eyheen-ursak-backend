@@ -2123,6 +2123,7 @@ app.post('/api/jobs/weekly-summary', asyncRoute(async (req, res) => {
 app.use(require('./extras').router);
 app.use(require('./invite').router);
 app.use(require('./extras2').router);
+app.use(require('./tickets').router);
 
 app.use('/api', (_req, res) => fail(res, 404, 'المسار غير موجود'));
 
