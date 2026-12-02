@@ -245,7 +245,7 @@ function guestDoc(view, g, opts) {
     : TPL.html(view, { unit: 3.9 });
 
   return `<!doctype html><html lang="ar" dir="rtl"><head>${head}
-${fontCss(o.relativeFonts)}${baseCss()}${TPL.CSS}
+${fontCss(o.relativeFonts)}${baseCss()}<style>${TPL.CSS}</style>
 <style>.sheet{background:#20171a}</style></head>
 <body><div class="sheet">${cover}
 <div class="rsvp">${rsvpInner}</div></div></body></html>`;
@@ -450,7 +450,7 @@ router.get('/r/:token/print', pageLimiter, asyncRoute(async (req, res) => {
     `default-src 'none'; img-src 'self' data: blob:; style-src 'unsafe-inline'; font-src ${FRONTEND_BASE}; script-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'`);
   res.send(`<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>طباعة الدعوة ${sizeKey.toUpperCase()} — ${H(inv.occasion_name)}</title>
-${fontCss()}${TPL.CSS}
+${fontCss()}<style>${TPL.CSS}</style>
 <style>
 @page{size:${size.w}mm ${size.h}mm;margin:0}
 html,body{margin:0;padding:0;background:#ece7e1}
