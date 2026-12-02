@@ -304,11 +304,11 @@
       `<div class="inv-sheet">` +
       svgWash(spec, Boolean(spec.tile)) +
       `<div class="inv-inner">` +
+      verseBlock +
       svgTop(spec, 'inv-top', photo ? 34 : 62, '') +
       (photoBlock || svgTop(spec, 'inv-ornament', 44, '')) +
       `<div class="inv-eyebrow">${esc(view.eyebrow || spec.eyebrow)}</div>` +
       `<div class="inv-rule"></div>` +
-      verseBlock +
       `<div class="inv-title">${esc(view.occasion_name || spec.occasion)}</div>` +
       `<div class="inv-blurb">${esc(view.welcome || spec.blurb)}</div>` +
       (detail ? `<div class="inv-detail">${detail}</div>` : '') +
@@ -355,10 +355,11 @@
 .inv-photo-circle{border-radius:50%;overflow:hidden}
 .inv-photo-arch{border-radius:50% 50% calc(var(--u)*1) calc(var(--u)*1)/42% 42% calc(var(--u)*1) calc(var(--u)*1);overflow:hidden}
 .inv-photo-frame{border-radius:calc(var(--u)*.6);overflow:hidden}
-.inv-verse{position:relative;z-index:2;font-family:Amiri,serif;font-size:calc(var(--u)*3.05);line-height:2.05;
+.inv-verse{position:relative;z-index:2;font-family:'Amiri Quran',Amiri,serif;font-size:calc(var(--u)*3.05);line-height:2.05;
   color:var(--ink);background:var(--verse-bg);border:1px solid var(--rule);border-radius:calc(var(--u)*.8);
   padding:calc(var(--u)*2) calc(var(--u)*2.2);max-width:calc(var(--u)*80);margin:calc(var(--u)*.5) 0;
-  text-align:center;word-break:normal;overflow-wrap:normal;hyphens:none}
+  text-align:center;word-break:normal;overflow-wrap:normal;hyphens:none;
+  min-height:calc(var(--u)*11);display:flex;align-items:center;justify-content:center}
 .inv-brand{font-family:Amiri,serif;font-weight:700;font-size:calc(var(--u)*2.7);letter-spacing:.22em;
   color:var(--gold);opacity:.85;margin-top:calc(var(--u)*2)}
 `;
