@@ -1037,7 +1037,6 @@ router.get('/r/:token', pageLimiter, asyncRoute(async (req, res) => {
   const place = hasInv ? (g.inv_place || '') : (g.card_show_place ? fallbackPlace : '');
   const welcome = hasInv ? (g.inv_welcome || '') : '';
   const saved = String(req.query.saved || '') === '1';
-  const statusBanner = g.status === 'confirmed'
   // تذكرة الدخول: رابطها مشتق من المناسبة نفسها، وتظهر لو مفعّلة عند صاحبها.
   let ticketUrl = null;
   if (g.tickets_enabled && g.event_date) {
@@ -1047,6 +1046,7 @@ router.get('/r/:token', pageLimiter, asyncRoute(async (req, res) => {
       if (exp) ticketUrl = `${PUBLIC_BASE}/t/${tk.ticketToken(g.id, g.notebook_id, exp)}`;
     } catch (_) { ticketUrl = null; }
   }
+  const statusBanner = g.status === 'confirmed'
     ? `<div class="ok">✓ حضورك مؤكد${g.headcount > 1 ? ` — ${g.headcount} أشخاص` : ''}. تشرفنا.</div>`
     : g.status === 'declined'
       ? '<div class="warn">سجّلنا اعتذارك، ووصل لصاحب المناسبة. يعوّضها الله خير.</div>'
@@ -1073,9 +1073,9 @@ router.get('/r/:token', pageLimiter, asyncRoute(async (req, res) => {
         <button class="btn green" type="submit" name="action" value="yes">✓ جايك بإذن الله</button>
         <button class="btn ghost" type="submit" name="action" value="no">ما أقدر أوصل</button>
       </form>
-      <div class="note">هذه صفحتك الخاصة — ردك ما يشوفه غير صاحب المناسبة، وباقي الضيوف ما يشوفون ردك ولا اسمك.</div>`,
+      <div class="note">هذه صفحتك الخاصة — ردك ما يشوفه غير صاحب المناسبة، وباقي الضيوف ما يشوفون ردك ولا اسمك.</div>
       ${g.attended_at ? '<div class="ok">✓ تذكرتك انمسحت عند الباب — أهلاً وسهلاً.</div>' : ''}
-      ${ticketUrl ? `<a class="btn main" style="background:#c85d70;color:#fff" href="${H(ticketUrl)}">🎟️ تذكرتي — أظهرها عند الباب</a>` : ''}
+      ${ticketUrl ? `<a class="btn main" style="background:#c85d70;color:#fff" href="${H(ticketUrl)}">🎟️ تذكرتي — أظهرها عند الباب</a>` : ''}`,
   });
 }));
 
