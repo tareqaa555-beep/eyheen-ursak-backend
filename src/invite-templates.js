@@ -167,6 +167,76 @@
 
   var ORDER = ['wedding', 'engagement', 'graduation', 'birthday', 'conference', 'expo'];
 
+  /* ─────────────────────────── لوحات الألوان ───────────────────────────
+   * اللون اختيار العميل لا القاعة. ستّ لوحات مشتركة تُطبَّق على أي قالب،
+   * كل واحدة تعيد تلوين الخلفية والإطار والزخرفة ولهجة الخطوط معاً.
+   * الأرقام في التعليق = نسبة تباين WCAG للنص الأساسي/التفاصيل على وسط الخلفية.
+   */
+  var PALETTES = [
+    { key: 'original', label: 'الأصلية' },
+    { key: 'emerald', label: 'زمردي وذهبي',
+      bg: ['#0b2b22', '#14503d', '#071f19'], ink: '#f7f3e6', dim: '#d6e5dc',
+      gold: '#d9b45e', accent: '#9ad3b4', panel: 'rgba(247,243,230,.10)', rule: 'rgba(217,180,94,.55)' },
+    { key: 'navy', label: 'كحلي وذهبي',
+      bg: ['#0a112c', '#1b2a55', '#060a1c'], ink: '#f0f3ff', dim: '#c8d3f2',
+      gold: '#cfab55', accent: '#9db2ff', panel: 'rgba(240,243,255,.09)', rule: 'rgba(207,171,85,.5)' },
+    { key: 'rose', label: 'وردي ورمادي',
+      bg: ['#fdf7f7', '#f0e2e5', '#e3d3d8'], ink: '#3b2b31', dim: '#6a5660',
+      gold: '#8c5f4a', accent: '#a8536a', panel: 'rgba(255,255,255,.62)', rule: 'rgba(140,95,74,.35)' },
+    { key: 'maroon', label: 'عنابي وذهبي',
+      bg: ['#3d0f18', '#7a2033', '#24080e'], ink: '#fdf4e8', dim: '#efd9c2',
+      gold: '#e6c07c', accent: '#f3d9a4', panel: 'rgba(255,244,232,.10)', rule: 'rgba(230,192,124,.55)' },
+    { key: 'mint', label: 'أخضر فاتح',
+      bg: ['#f4fbf6', '#e2f1e8', '#cfe6d7'], ink: '#1c3b2c', dim: '#426653',
+      gold: '#2f6a4c', accent: '#2f7d5b', panel: 'rgba(255,255,255,.6)', rule: 'rgba(47,106,76,.3)' },
+    { key: 'onyx', label: 'أسود وذهبي',
+      bg: ['#121212', '#221d18', '#050505'], ink: '#f7f0e3', dim: '#d3c7b2',
+      gold: '#d8b56a', accent: '#e9c98a', panel: 'rgba(247,240,227,.08)', rule: 'rgba(216,181,106,.5)' },
+  ];
+
+  var PAL_BY_KEY = {};
+  PALETTES.forEach(function (p) { PAL_BY_KEY[p.key] = p; });
+
+  function paletteList() {
+    return PALETTES.map(function (p) { return { key: p.key, label: p.label }; });
+  }
+
+  /** يدمج اللوحة فوق ألوان القالب — الأصلي = ألوان القالب نفسها. */
+  function resolve(spec, paletteKey) {
+    var p = PAL_BY_KEY[paletteKey];
+    if (!p || !p.bg) return spec;
+    var out = {};
+    for (var k in spec) if (Object.prototype.hasOwnProperty.call(spec, k)) out[k] = spec[k];
+    out.bg = p.bg;
+    out.ink = p.ink; out.dim = p.dim; out.gold = p.gold;
+    out.accent = p.accent; out.panel = p.panel; out.rule = p.rule;
+    out.palette = p.key;
+    return out;
+  }
+
+  /* ─────────────────────────── آية سورة الروم ٢١ ───────────────────────────
+   * نصّ مقدّس: يُخزَّن مرة واحدة هنا ولا يُركَّب ولا يُقصّ ولا يُعدَّل أبداً.
+   */
+  var VERSE_FULL = 'وَمِنْ آيَاتِهِ أَنْ خَلَقَ لَكُم مِّنْ أَنفُسِكُمْ أَزْوَاجًا لِّتَسْكُنُوا إِلَيْهَا وَجَعَلَ بَيْنَكُم مَّوَدَّةً وَرَحْمَةً ۚ إِنَّ فِي ذَٰلِكَ لَآيَاتٍ لِّقَوْمٍ يَتَفَكَّرُونَ';
+  var VERSE_SHORT = 'وَجَعَلَ بَيْنَكُم مَّوَدَّةً وَرَحْمَةً';
+
+  /** نص الآية بحسب اختيار المناسبة: none | full | short (الافتراضي حسب القالب). */
+  function verseFor(view) {
+    var mode = String(view.verse || 'auto');
+    if (mode === 'none' || mode === 'off') return '';
+    if (mode === 'short') return VERSE_SHORT;
+    if (mode === 'full') return VERSE_FULL;
+    var spec = templateFor(view.template, view.occasion);
+    return (spec.key === 'wedding' || spec.key === 'engagement') ? VERSE_FULL : '';
+  }
+
+  /** شكل خانة الصورة لكل قالب: دائري | قوس | إطار. */
+  var PHOTO_SHAPE = {
+    wedding: 'arch', engagement: 'circle', graduation: 'circle',
+    birthday: 'circle', conference: 'frame', expo: 'frame',
+  };
+
+
   /** القالب المناسب لكل مناسبة — الاختيار اليدوي يسبق. */
   var BY_OCCASION = {
     'عرس': 'wedding', 'خطوبة': 'engagement', 'تخرج': 'graduation',
@@ -210,8 +280,10 @@
 
   function html(view, opts) {
     var o = opts || {};
-    var spec = templateFor(view.template, view.occasion);
+    var spec = resolve(templateFor(view.template, view.occasion), view.palette);
     var guest = String(view.guest_name || '').trim();
+    var verse = verseFor(view);
+    var photo = String(view.photo_url || '').trim();
     var lines = [];
     if (view.when_text) lines.push(['inv-when', view.when_text]);
     if (view.time_text) lines.push(['inv-time', view.time_text]);
@@ -220,13 +292,23 @@
       return `<div class="${l[0]}">${esc(l[1])}</div>`;
     }).join('');
 
+    var shape = PHOTO_SHAPE[spec.key] || 'circle';
+    var photoBlock = photo
+      ? `<div class="inv-photo inv-photo-${shape}"><img src="${esc(photo)}" alt=""></div>`
+      : '';
+    var verseBlock = verse
+      ? `<div class="inv-verse" dir="rtl">${esc(verse)}</div>`
+      : '';
+
     var inner =
       `<div class="inv-sheet">` +
       svgWash(spec, Boolean(spec.tile)) +
       `<div class="inv-inner">` +
-      svgTop(spec, 'inv-top', 62, '') +
+      svgTop(spec, 'inv-top', photo ? 34 : 62, '') +
+      (photoBlock || svgTop(spec, 'inv-ornament', 44, '')) +
       `<div class="inv-eyebrow">${esc(view.eyebrow || spec.eyebrow)}</div>` +
       `<div class="inv-rule"></div>` +
+      verseBlock +
       `<div class="inv-title">${esc(view.occasion_name || spec.occasion)}</div>` +
       `<div class="inv-blurb">${esc(view.welcome || spec.blurb)}</div>` +
       (detail ? `<div class="inv-detail">${detail}</div>` : '') +
@@ -235,7 +317,7 @@
       `<div class="inv-brand">مناسباتك</div>` +
       `</div></div>`;
 
-    return `<div class="inv inv-${spec.key}" style="--u:${o.unit || 3.9}px;--ink:${spec.ink};--dim:${spec.dim};--gold:${spec.gold};--accent:${spec.accent};--rule:${spec.rule};--panel:${spec.panel};--bg0:${spec.bg[0]};--bg1:${spec.bg[1]};--bg2:${spec.bg[2]}">${inner}</div>`;
+    return `<div class="inv inv-${spec.key}" style="--u:${o.unit || 3.9}px;--ink:${spec.ink};--dim:${spec.dim};--gold:${spec.gold};--accent:${spec.accent};--rule:${spec.rule};--panel:${spec.panel};--verse-bg:${spec.bg[1]};--bg0:${spec.bg[0]};--bg1:${spec.bg[1]};--bg2:${spec.bg[2]}">${inner}</div>`;
   }
 
   /** أنماط القالب المطلوبة لصفحة كاملة (تُحقن مرة واحدة في <style>). */
@@ -267,6 +349,16 @@
 .inv-place{font-size:calc(var(--u)*3.3);line-height:1.6;color:var(--dim);overflow-wrap:anywhere}
 .inv-guest{font-size:calc(var(--u)*3.5);color:var(--dim);margin-top:calc(var(--u)*1.2)}
 .inv-guest b{font-family:Amiri,serif;font-size:calc(var(--u)*4.6);color:var(--ink);font-weight:700}
+.inv-photo{position:relative;z-index:2;width:calc(var(--u)*29);height:calc(var(--u)*29);
+  margin:0 0 calc(var(--u)*.5);background:var(--panel);box-shadow:0 0 0 calc(var(--u)*.35) var(--rule)}
+.inv-photo img{width:100%;height:100%;object-fit:cover;display:block;border:0}
+.inv-photo-circle{border-radius:50%;overflow:hidden}
+.inv-photo-arch{border-radius:50% 50% calc(var(--u)*1) calc(var(--u)*1)/42% 42% calc(var(--u)*1) calc(var(--u)*1);overflow:hidden}
+.inv-photo-frame{border-radius:calc(var(--u)*.6);overflow:hidden}
+.inv-verse{position:relative;z-index:2;font-family:Amiri,serif;font-size:calc(var(--u)*3.05);line-height:2.05;
+  color:var(--ink);background:var(--verse-bg);border:1px solid var(--rule);border-radius:calc(var(--u)*.8);
+  padding:calc(var(--u)*2) calc(var(--u)*2.2);max-width:calc(var(--u)*80);margin:calc(var(--u)*.5) 0;
+  text-align:center;word-break:normal;overflow-wrap:normal;hyphens:none}
 .inv-brand{font-family:Amiri,serif;font-weight:700;font-size:calc(var(--u)*2.7);letter-spacing:.22em;
   color:var(--gold);opacity:.85;margin-top:calc(var(--u)*2)}
 `;
@@ -339,7 +431,7 @@
   /** يرسم الدعوة كاملة على الكانفس. view كما في html()، opts:{guest:true}. */
   function poster(canvas, view, opts) {
     var o = opts || {};
-    var spec = templateFor(view.template, view.occasion);
+    var spec = resolve(templateFor(view.template, view.occasion), view.palette);
     var W = canvas.width;
     var H = canvas.height;
     var u = W / 100;
@@ -367,7 +459,31 @@
     var cx = W / 2;
     var maxW = W * 0.84;
 
-    var y = H * 0.30;
+    // خانة الصورة (اختيارية): تُقصّ داخل الكادر بلا تمديد
+    var hasPhoto = Boolean(o.photo && o.photo.width);
+    if (hasPhoto) {
+      var ps = u * 27;
+      var px = cx - ps / 2;
+      var py = H * 0.085;
+      var ph = ps * (spec.key === 'wedding' ? 1.16 : 1);
+      var shape = PHOTO_SHAPE[spec.key] || 'circle';
+      ctx.save();
+      if (shape === 'arch') archPath(ctx, px, py, ps, ph, ps * 0.5);
+      else if (shape === 'frame') roundRect(ctx, px, py, ps, ph, u * 2);
+      else { ctx.beginPath(); ctx.arc(cx, py + ph / 2, ps / 2, 0, Math.PI * 2); }
+      ctx.clip();
+      coverDraw(ctx, o.photo, px, py, ps, ph);
+      ctx.restore();
+      ctx.strokeStyle = spec.gold;
+      ctx.lineWidth = Math.max(2, W * 0.0035);
+      ctx.beginPath();
+      if (shape === 'arch') archPath(ctx, px, py, ps, ph, ps * 0.5);
+      else if (shape === 'frame') roundRect(ctx, px, py, ps, ph, u * 2);
+      else ctx.arc(cx, py + ph / 2, ps / 2, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    var y = H * (hasPhoto ? 0.33 : 0.30);
     var eyebrowSize = u * 3.1;
     ctx.fillStyle = spec.accent;
     ctx.font = '700 ' + eyebrowSize + 'px Tajawal, sans-serif';
@@ -377,7 +493,35 @@
     ctx.strokeStyle = spec.rule;
     ctx.lineWidth = Math.max(1, W * 0.0012);
     ctx.beginPath(); ctx.moveTo(cx - u * 8, y); ctx.lineTo(cx + u * 8, y); ctx.stroke();
-    y += u * 8.4;
+    y += u * 6.2;
+
+    // الآية (لو مفعّلة): كتلة بخلفية صلبة، بلا زخرفة تلامس الحروف
+    var verse = verseFor(view);
+    if (verse) {
+      var verseSize = u * 3.0;
+      ctx.direction = 'rtl';
+      ctx.font = '400 ' + verseSize + 'px Amiri, serif';
+      var vlines = wrap(ctx, verse, W * 0.76, 'Amiri, serif', '400', verseSize);
+      if (vlines.length > 4) {
+        verseSize = u * 2.5;
+        ctx.font = '400 ' + verseSize + 'px Amiri, serif';
+        vlines = wrap(ctx, verse, W * 0.78, 'Amiri, serif', '400', verseSize);
+      }
+      var vh = vlines.length * verseSize * 2.0 + u * 3.4;
+      var vw = W * 0.86;
+      ctx.fillStyle = spec.bg[1];
+      roundRect(ctx, cx - vw / 2, y - u * 2.2, vw, vh, u * 1.6);
+      ctx.fill();
+      ctx.strokeStyle = spec.rule;
+      ctx.lineWidth = Math.max(1, W * 0.001);
+      ctx.stroke();
+      ctx.fillStyle = spec.ink;
+      var vy = y + u * 1.5 + verseSize;
+      for (var vi = 0; vi < vlines.length; vi += 1) {
+        ctx.fillText(vlines[vi], cx, vy + vi * verseSize * 2.0);
+      }
+      y += vh + u * 1.8;
+    }
 
     var titleSize = fitFont(ctx, String(view.occasion_name || spec.occasion), maxW, u * 9.4, u * 5, 'Amiri, serif', '700');
     var titleLines = wrap(ctx, String(view.occasion_name || spec.occasion), maxW, 'Amiri, serif', '700', titleSize);
@@ -454,6 +598,28 @@
     return canvas;
   }
 
+  /** كادر بقوس علوي (للعرس) — القاعدة مستقيمة والقمة مقوّسة. */
+  function archPath(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x, y + h);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + w / 2, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+    ctx.lineTo(x + w, y + h);
+    ctx.closePath();
+  }
+
+  /** يرسم الصورة «cover» داخل الكادر: تعبئة بلا تمديد ولا قصّ للوجوه. */
+  function coverDraw(ctx, img, x, y, w, h) {
+    var iw = img.naturalWidth || img.width;
+    var ih = img.naturalHeight || img.height;
+    if (!iw || !ih) return;
+    var r = Math.max(w / iw, h / ih);
+    var dw = iw * r;
+    var dh = ih * r;
+    ctx.drawImage(img, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
+  }
+
   function roundRect(ctx, x, y, w, h, r) {
     ctx.beginPath();
     ctx.moveTo(x + r, y);
@@ -515,6 +681,9 @@
 
   return {
     SPECS: SPECS, ORDER: ORDER, BY_OCCASION: BY_OCCASION,
+    PALETTES: PALETTES, paletteList: paletteList, resolve: resolve,
+    VERSE_FULL: VERSE_FULL, VERSE_SHORT: VERSE_SHORT, verseFor: verseFor,
+    PHOTO_SHAPE: PHOTO_SHAPE,
     templateFor: templateFor, html: html, CSS: CSS, poster: poster,
     pdfFromJpeg: pdfFromJpeg, esc: esc,
     list: function () {
