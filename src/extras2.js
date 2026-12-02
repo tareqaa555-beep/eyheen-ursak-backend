@@ -101,12 +101,20 @@ const MONTHS = ['يناير', 'فبراير', 'مارس', 'أبريل', 'ماي�
 const SLOT_AR = { morning: 'صباحي', evening: 'مسائي', full: 'يوم كامل' };
 
 function dateAr(iso) {
-  if (!iso) return '';
-  const p = String(iso).slice(0, 10).split('-');
-  if (p.length !== 3) return String(iso);
+  const s = isoOf(iso);
+  if (!s) return '';
+  const p = s.split('-');
+  if (p.length !== 3) return s;
   const d = new Date(Date.UTC(Number(p[0]), Number(p[1]) - 1, Number(p[2])));
-  if (Number.isNaN(d.getTime())) return String(iso);
+  if (Number.isNaN(d.getTime())) return s;
   return `${WEEKDAYS[d.getUTCDay()]} ${Number(p[2])} ${MONTHS[Number(p[1]) - 1]} ${p[0]}`;
+}
+
+/** تاريخ بصيغة YYYY-MM-DD من نص أو Date (pg يرجع عمود date كائن Date). */
+function isoOf(value) {
+  if (!value) return null;
+  if (value instanceof Date) return value.toISOString().slice(0, 10);
+  return String(value).slice(0, 10);
 }
 
 function money(n) {
@@ -554,11 +562,14 @@ router.post('/api/notebook/items/:id/pay', auth.requireAuth, asyncRoute(async (r
   res.json({ item: itemJson(await db.get(`${ITEM_SELECT} WHERE i.id = $1`, [row.id])), notebook: notebookJson(loaded.nb, loaded.items), message: `تم تسجيل ${money(amount)} ريال مدفوعة` });
 }));
 
-/* DELETE /api/notebook/items/:id — حذف بند يدوي (بنود الحجز تبقى للمرجع). */
+/* DELETE /api/notebook/items/:id — حذف بند يدوي، أو بند حجز صار حجزه غير موجود. */
 router.delete('/api/notebook/items/:id', auth.requireAuth, asyncRoute(async (req, res) => {
   const row = await ownItem(req, res);
   if (!row) return undefined;
-  if (row.source !== 'manual') return fail(res, 409, 'بند الحجز مربوط بحجزك — ألغِ الحجز نفسه بدل حذفه');
+  if (row.source === 'booking' && row.booking_id) {
+    const live = await db.get('SELECT id FROM bookings WHERE id = $1', [row.booking_id]);
+    if (live) return fail(res, 409, 'بند الحجز مربوط بحجزك — ألغِ الحجز نفسه بدل حذفه');
+  }
   await db.query('DELETE FROM notebook_items WHERE id = $1', [row.id]);
   const loaded = await loadNotebook(req.user.id);
   res.json({ ok: true, notebook: notebookJson(loaded.nb, loaded.items) });
@@ -935,7 +946,7 @@ function cardJson(nb) {
     show_place: Boolean(nb.card_show_place),
     title: nb.title,
     occasion: nb.occasion,
-    event_date: nb.event_date || null,
+    event_date: isoOf(nb.event_date),
     place: nb.card_show_place ? (nb.venue_name || nb.hall_name || '') : '',
   };
 }
@@ -1078,7 +1089,7 @@ function parseImage(dataUrl) {
   const m = raw.match(/^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/);
   if (!m) return null;
   const buf = Buffer.from(m[2].replace(/\s/g, ''), 'base64');
-  if (buf.length < 1000 || buf.length > 3 * 1024 * 1024) return null;
+  if (buf.length < 200 || buf.length > 3 * 1024 * 1024) return null;
   return { mime: m[1] === 'image/jpg' ? 'image/jpeg' : m[1], bytes: buf };
 }
 
