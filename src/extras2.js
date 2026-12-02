@@ -288,7 +288,7 @@ async function ensureNotebook(userId) {
     [userId, title, occasion, booking ? booking.date : null, booking ? booking.slot : 'full', booking ? booking.hall_id : null, booking ? booking.hall_name : null]
   );
   nb = await db.get(
-    `SELECT n.*, h.name AS hall_name FROM notebooks n LEFT JOIN halls h ON h.id = n.hall_id
+    `SELECT n.*, h.name AS hall_name, h.area AS hall_area FROM notebooks n LEFT JOIN halls h ON h.id = n.hall_id
       WHERE n.customer_id = $1 AND n.is_active ORDER BY n.id DESC LIMIT 1`,
     [userId]
   );
@@ -733,9 +733,69 @@ router.post('/api/calculator', calcLimiter, asyncRoute(async (req, res) => {
 
 /* ═════════════════════════ ٧) دعوة الضيوف ═════════════════════════ */
 
-function guestJson(g, nb) {
+/* ─── بيانات الدعوة: سجل واحد لكل مناسبة، وكل نص دعوة يُبنى منه ─── */
+
+/** الافتراضي المعروض قبل الحفظ: يُعبّى من الحجز/الصالة المرتبطة إن وجدت. */
+function inviteDefaults(nb) {
+  const n = nb || {};
+  const place = [n.venue_name || n.hall_name || '', n.hall_area || '']
+    .map((s) => String(s || '').trim()).filter(Boolean).join(' · ');
+  return {
+    occasion_name: String(n.title || '').trim() || 'مناسبتي',
+    date_text: dateAr(n.event_date),
+    time_text: SLOT_AR[n.slot] || '',
+    place,
+    welcome: '',
+  };
+}
+
+/** يقرأ سجل الدعوة (أو يرجّع الافتراضي إن لم يُحفظ بعد) — سجل واحد لكل دفتر. */
+async function loadInvite(nb) {
+  const defaults = inviteDefaults(nb);
+  const row = await db.get('SELECT * FROM invitation_settings WHERE notebook_id = $1', [nb && nb.id]);
+  if (!row) return { saved: false, settings: defaults, defaults, updated_at: null };
+  return {
+    saved: true,
+    settings: {
+      occasion_name: String(row.occasion_name || '').trim() || defaults.occasion_name,
+      date_text: row.date_text || '',
+      time_text: row.time_text || '',
+      place: row.place || '',
+      welcome: row.welcome || '',
+    },
+    defaults,
+    updated_at: stamp(row.updated_at),
+  };
+}
+
+/** نفس السجل من رقم الدفتر (لمسارات لا تمر على ensureNotebook). */
+async function inviteForNotebook(notebookId) {
+  const nb = await db.get(
+    `SELECT n.*, h.name AS hall_name, h.area AS hall_area FROM notebooks n LEFT JOIN halls h ON h.id = n.hall_id WHERE n.id = $1`,
+    [notebookId]
+  );
+  return (await loadInvite(nb || {})).settings;
+}
+
+/**
+ * نص الدعوة لضيف واحد — نفس ترتيب الأسطر في الواجهة (المعاينة الحيّة) والخادم:
+ * تحية الضيف، اسم المناسبة، التاريخ والوقت، المكان، سطر صاحب المناسبة، ثم رابطه الخاص.
+ */
+function inviteText(name, url, v) {
+  const s = v || {};
+  const out = [`السلام عليكم ${String(name || '').trim() || 'ضيفنا العزيز'}، تشرفنا بدعوتك`];
+  const when = [s.date_text, s.time_text].map((x) => String(x || '').trim()).filter(Boolean).join(' · ');
+  const head = s.occasion_name ? (when ? `«${s.occasion_name}» — ${when}` : `«${s.occasion_name}»`) : when;
+  if (head) out.push(head);
+  if (s.place) out.push(`المكان: ${s.place}`);
+  if (s.welcome) out.push(String(s.welcome).trim());
+  out.push(`رابطك الخاص لتأكيد الحضور: ${url}`);
+  return out.join('\n');
+}
+
+function guestJson(g, nb, invite) {
   const rsvp = `${PUBLIC_BASE}/r/${g.token}`;
-  const message = `السلام عليكم ${g.name}، تشرفنا بدعوتك لمناسبة «${nb.title}» يوم ${dateAr(nb.event_date)}. أكّد حضورك من رابطك الخاص: ${rsvp}`;
+  const message = inviteText(g.name, rsvp, invite);
   return {
     id: g.id,
     name: g.name,
@@ -750,6 +810,66 @@ function guestJson(g, nb) {
   };
 }
 
+/* GET /api/invitation — بيانات الدعوة المحفوظة + الافتراضي المعروض قبل الحفظ. */
+router.get('/api/invitation', auth.requireAuth, asyncRoute(async (req, res) => {
+  const loaded = await loadNotebook(req.user.id);
+  if (!loaded) return fail(res, 404, 'ما قدرنا نفتح دفترك');
+  const inv = await loadInvite(loaded.nb);
+  res.json({
+    invitation: inv.settings,
+    saved: inv.saved,
+    defaults: inv.defaults,
+    updated_at: inv.updated_at,
+    notebook: notebookRowJson(loaded.nb),
+  });
+}));
+
+/** يحفظ الجسم على سجل الدعوة: كل حقل موجود يُحدَّث، والباقي يبقى كما هو. */
+async function saveInvite(req, res) {
+  const body = req.body || {};
+  const loaded = await loadNotebook(req.user.id);
+  if (!loaded) return fail(res, 404, 'ما قدرنا نفتح دفترك');
+  const nb = loaded.nb;
+  const cur = await loadInvite(nb);
+
+  const read = (key, max, fallback) => (body[key] === undefined ? fallback : (cleanText(body[key], max) || ''));
+  const next = {
+    occasion_name: read('occasion_name', 80, cur.settings.occasion_name),
+    date_text: read('date_text', 60, cur.settings.date_text),
+    time_text: read('time_text', 40, cur.settings.time_text),
+    place: read('place', 120, cur.settings.place),
+    welcome: read('welcome', 240, cur.settings.welcome),
+  };
+  if (!next.occasion_name) return fail(res, 400, 'اكتب اسم المناسبة أو الجهة');
+
+  await db.query(
+    `INSERT INTO invitation_settings (notebook_id, occasion_name, date_text, time_text, place, welcome)
+     VALUES ($1,$2,$3,$4,$5,$6)
+     ON CONFLICT (notebook_id) DO UPDATE SET
+       occasion_name = EXCLUDED.occasion_name,
+       date_text     = EXCLUDED.date_text,
+       time_text     = EXCLUDED.time_text,
+       place         = EXCLUDED.place,
+       welcome       = EXCLUDED.welcome,
+       updated_at    = now()`,
+    [nb.id, next.occasion_name, next.date_text, next.time_text, next.place, next.welcome]
+  );
+
+  const fresh = await loadInvite(nb);
+  res.json({
+    invitation: fresh.settings,
+    saved: true,
+    defaults: fresh.defaults,
+    updated_at: fresh.updated_at,
+    message: 'انحفظت بيانات الدعوة — كل دعوة بعدها تطلع منها',
+  });
+}
+
+/* PUT /api/invitation — حفظ بيانات الدعوة لمناسبتك (سجل واحد لكل مناسبة). */
+router.put('/api/invitation', auth.requireAuth, asyncRoute(saveInvite));
+/* PATCH /api/invitation — تعديل جزئي: يكفي ترسل اللي تغيّر. */
+router.patch('/api/invitation', auth.requireAuth, asyncRoute(saveInvite));
+
 /* GET /api/guests — لوحة الدعوة: مؤكد/معتذر/لم يرد + عدد الحضور المؤكد. */
 router.get('/api/guests', auth.requireAuth, asyncRoute(async (req, res) => {
   const loaded = await loadNotebook(req.user.id);
@@ -757,8 +877,9 @@ router.get('/api/guests', auth.requireAuth, asyncRoute(async (req, res) => {
   const { nb } = loaded;
   const rows = await db.all('SELECT * FROM guests WHERE notebook_id = $1 ORDER BY status, name', [nb.id]);
   const confirmed = rows.filter((g) => g.status === 'confirmed');
+  const invite = (await loadInvite(nb)).settings;
   res.json({
-    guests: rows.map((g) => guestJson(g, nb)),
+    guests: rows.map((g) => guestJson(g, nb, invite)),
     counts: {
       total: rows.length,
       confirmed: confirmed.length,
@@ -823,10 +944,11 @@ router.post('/api/guests', auth.requireAuth, asyncRoute(async (req, res) => {
     if (ins) added += 1; else dup += 1;
   }
   const rows = await db.all('SELECT * FROM guests WHERE notebook_id = $1 ORDER BY id DESC LIMIT 300', [nb.id]);
+  const invite = (await loadInvite(nb)).settings;
   res.status(201).json({
     added,
     duplicates: dup,
-    guests: rows.map((g) => guestJson(g, nb)),
+    guests: rows.map((g) => guestJson(g, nb, invite)),
     message: `أضفنا ${added} ضيف${dup ? ` و${dup} رقم موجود مسبقاً` : ''} — لكل واحد رابط دعوة خاص.`,
   });
 }));
@@ -870,7 +992,8 @@ router.patch('/api/guests/:id', auth.requireAuth, asyncRoute(async (req, res) =>
   if (!sets.length) return fail(res, 400, 'ما فيه شي نحدّثه');
   await db.query(`UPDATE guests SET ${sets.join(', ')} WHERE id = $1`, vals);
   const fresh = await db.get('SELECT * FROM guests WHERE id = $1', [row.id]);
-  res.json({ guest: guestJson(fresh, row), message: 'تم تحديث الضيف' });
+  const invite = await inviteForNotebook(row.notebook_id);
+  res.json({ guest: guestJson(fresh, row, invite), message: 'تم تحديث الضيف' });
 }));
 
 /* DELETE /api/guests/:id */
@@ -888,8 +1011,11 @@ router.get('/r/:token', pageLimiter, asyncRoute(async (req, res) => {
   const token = String(req.params.token || '').slice(0, 60);
   const g = await db.get(
     `SELECT g.id, g.name, g.status, g.headcount, n.title, n.occasion, n.event_date, n.slot,
-            n.venue_name, n.card_show_place, h.name AS hall_name, h.area AS hall_area
+            n.venue_name, n.card_show_place, h.name AS hall_name, h.area AS hall_area,
+            inv.occasion_name AS inv_occasion_name, inv.date_text AS inv_date_text,
+            inv.time_text AS inv_time_text, inv.place AS inv_place, inv.welcome AS inv_welcome
        FROM guests g JOIN notebooks n ON n.id = g.notebook_id LEFT JOIN halls h ON h.id = n.hall_id
+       LEFT JOIN invitation_settings inv ON inv.notebook_id = n.id
       WHERE g.token = $1`,
     [token]
   );
@@ -901,7 +1027,14 @@ router.get('/r/:token', pageLimiter, asyncRoute(async (req, res) => {
     });
   }
 
-  const place = g.card_show_place ? (g.venue_name || g.hall_name || '') + (g.hall_area ? ' · ' + g.hall_area : '') : '';
+  // بيانات الدعوة المحفوظة هي المصدر: إن ما انحفظت بعد نرجع لبيانات الدفتر والحجز.
+  const hasInv = g.inv_occasion_name !== null && g.inv_occasion_name !== undefined;
+  const fallbackPlace = (g.venue_name || g.hall_name || '') + (g.hall_area ? ' · ' + g.hall_area : '');
+  const who = hasInv ? g.inv_occasion_name : g.title;
+  const when = hasInv ? (g.inv_date_text || '') : dateAr(g.event_date);
+  const timeText = hasInv ? (g.inv_time_text || '') : (SLOT_AR[g.slot] || '');
+  const place = hasInv ? (g.inv_place || '') : (g.card_show_place ? fallbackPlace : '');
+  const welcome = hasInv ? (g.inv_welcome || '') : '';
   const saved = String(req.query.saved || '') === '1';
   const statusBanner = g.status === 'confirmed'
     ? `<div class="ok">✓ حضورك مؤكد${g.headcount > 1 ? ` — ${g.headcount} أشخاص` : ''}. تشرفنا.</div>`
@@ -910,16 +1043,16 @@ router.get('/r/:token', pageLimiter, asyncRoute(async (req, res) => {
       : '<div class="warn">ما وصلنا ردك بعد — أكّد من الأزرار تحت.</div>';
 
   renderPage(res, {
-    title: `${g.title} — دعوة خاصة`,
-    desc: `${dateAr(g.event_date)}${place ? ' · ' + place : ''}`,
+    title: `${who} — دعوة خاصة`,
+    desc: [when, timeText, place].filter(Boolean).join(' · '),
     canonical: `${PUBLIC_BASE}/r/${token}`,
     body: `
-      <h1>${H(g.title)}</h1>
+      <h1>${H(who)}</h1>
       <span class="chip">${H(g.occasion)}</span>
-      <div class="when">${H(dateAr(g.event_date))}</div>
-      <div class="when" style="font-size:14px;font-weight:400;color:#7c6f6b">${H(SLOT_AR[g.slot] || '')}</div>
+      ${when ? `<div class="when">${H(when)}</div>` : ''}
+      ${timeText ? `<div class="when" style="font-size:14px;font-weight:400;color:#7c6f6b">${H(timeText)}</div>` : ''}
       ${place ? `<div class="where">${H(place)}</div>` : ''}
-      <p style="font-size:14px;margin:12px 0 0">أهلاً ${H(g.name)} — تشرّفنا بدعوتك. من هنا تأكيد حضورك في ثانية:</p>
+      <p style="font-size:14px;margin:12px 0 0">أهلاً ${H(g.name)} — ${H(welcome || 'تشرّفنا بدعوتك')}. من هنا تأكيد حضورك في ثانية:</p>
       ${saved ? '<div class="ok">تم تسجيل ردك، وصاحب المناسبة يشوفه.</div>' : ''}
       ${statusBanner}
       <form method="post" action="/r/${H(token)}">
