@@ -111,6 +111,7 @@ async function loadNotebook(userId) {
 async function designOf(notebookId) {
   const row = await db.get('SELECT * FROM invite_design WHERE notebook_id = $1', [notebookId]);
   const ph = await db.get('SELECT updated_at FROM invite_photo WHERE notebook_id = $1', [notebookId]);
+  const vo = await db.get('SELECT updated_at, secs FROM invite_voice WHERE notebook_id = $1', [notebookId]);
   return {
     template: row ? row.template : 'auto',
     palette: row && row.palette ? row.palette : 'original',
@@ -119,6 +120,9 @@ async function designOf(notebookId) {
     tickets: row ? Boolean(row.tickets) : false,
     photo_url: ph ? `${PUBLIC_BASE}/api/invite/photo/${notebookId}?v=${Date.parse(ph.updated_at) || 0}` : '',
     has_photo: Boolean(ph),
+    voice_url: vo ? `${PUBLIC_BASE}/api/invite/voice/${notebookId}?v=${Date.parse(vo.updated_at) || 0}` : '',
+    voice_secs: vo ? Number(vo.secs || 0) : 0,
+    has_voice: Boolean(vo),
     updated_at: row ? stamp(row.updated_at) : null,
   };
 }
@@ -187,6 +191,10 @@ body{margin:0;font-family:Tajawal,system-ui,sans-serif;color:#2f2a2a;background:
 .wish b{font-size:15px;color:#3a2b2b}
 .wish .hint{font-size:12px;color:#8d7b74;line-height:1.6}
 .wish input{padding:11px 12px;border-radius:10px;border:1px solid #e0d2cb;background:#fff;color:#2f2a2a;font-family:inherit;font-size:14px;width:100%}
+.voice{margin-top:16px;border-top:1px solid #e6dad3;padding-top:14px}
+.voice b{font-size:15px;color:#3a2b2b}
+.voice audio{width:100%;margin-top:8px}
+.voice .hint{font-size:12px;color:#8d7b74;line-height:1.6;margin-top:4px}
 .rsvp h2{font-family:Amiri,serif;font-size:20px;margin:0 0 4px}
 .lede{font-size:13px;color:#6b5d58;margin:0 0 6px}
 .ok{background:#eef7f1;border:1px solid #cfe6d8;color:#225f45;border-radius:14px;padding:11px;font-size:13.5px;margin:10px 0}
@@ -240,6 +248,11 @@ function guestDoc(view, g, opts) {
   ${headcount}
   ${o.preview ? `<div>${buttons}</div>` : `<form method="post" action="/r/${H(token)}">${buttons}</form>`}
   ${cal ? `<a class="btn line" href="${H(cal)}" target="_blank" rel="noopener">أضف الموعد لتقويمي</a>` : ''}
+  ${o.voiceUrl ? `<div class="voice">
+    <b>رسالة صوتية من صاحب المناسبة</b>
+    <audio controls preload="none" src="${H(o.voiceUrl)}"></audio>
+    <div class="hint">${o.voiceSecs ? H(o.voiceSecs) + ' ثانية · ' : ''}ما تشتغل إلا لما تضغط تشغيل — ما نحمّلها إلا وقتها.</div>
+  </div>` : ''}
   ${o.preview ? '' : `<form class="wish" method="post" action="/api/invite/wish">
     <input type="hidden" name="token" value="${H(token)}">
     <b>بارك للمناسبة</b>
@@ -506,13 +519,78 @@ router.get('/r/:token', pageLimiter, asyncRoute(async (req, res) => {
   const html = guestDoc(view, g, {
     saved: String(req.query.saved || '') === '1',
     wished: String(req.query.wished || '') === '1',
+    voiceUrl: design.voice_url || '',
+    voiceSecs: design.voice_secs || 0,
     artworkUrl: await artworkUrlFor(g.notebook_id),
   });
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Content-Security-Policy',
-    `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; font-src ${FRONTEND_BASE}; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`);
+    `default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; font-src ${FRONTEND_BASE}; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`);
   res.send(html);
+}));
+
+/* ─────────────────────── الرسالة الصوتية ─────────────────────── */
+const VOICE_MAX_BYTES = 1200 * 1024;
+const VOICE_TYPES = ['audio/webm', 'audio/ogg', 'audio/mp4', 'audio/mpeg', 'audio/aac', 'audio/x-m4a'];
+
+router.post('/api/invite/voice', auth.requireAuth, asyncRoute(async (req, res) => {
+  const nb = await loadNotebook(req.user.id);
+  if (!nb) return fail(res, 404, 'ما قدرنا نفتح دفترك');
+  const raw = String((req.body || {}).data || '');
+  const m = /^data:(audio\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/i.exec(raw);
+  if (!m) return fail(res, 400, 'أرسل التسجيل من الاستوديو');
+  const mime = m[1].toLowerCase();
+  if (VOICE_TYPES.indexOf(mime) === -1) return fail(res, 400, 'صيغة الصوت غير مدعومة');
+  const bytes = Buffer.from(m[2], 'base64');
+  if (!bytes.length) return fail(res, 400, 'التسجيل فاضي');
+  if (bytes.length > VOICE_MAX_BYTES) return fail(res, 413, 'التسجيل أكبر من المسموح — سجّل أقصر');
+  const secs = Math.max(0, Math.min(60, Math.round(Number((req.body || {}).secs) || 0)));
+  await db.query(
+    `INSERT INTO invite_voice (notebook_id, mime, bytes, secs, updated_at) VALUES ($1,$2,$3,$4,now())
+     ON CONFLICT (notebook_id) DO UPDATE SET mime = EXCLUDED.mime, bytes = EXCLUDED.bytes, secs = EXCLUDED.secs, updated_at = now()`,
+    [nb.id, mime, bytes, secs]
+  );
+  const design = await designOf(nb.id);
+  res.json({ ok: true, design, voice_url: design.voice_url, secs, message: 'التسجيل انحفظ — يظهر للضيف بزر تشغيل' });
+}));
+
+router.delete('/api/invite/voice', auth.requireAuth, asyncRoute(async (req, res) => {
+  const nb = await loadNotebook(req.user.id);
+  if (!nb) return fail(res, 404, 'ما قدرنا نفتح دفترك');
+  await db.query('DELETE FROM invite_voice WHERE notebook_id = $1', [nb.id]);
+  res.json({ ok: true, has_voice: false, message: 'انشال التسجيل' });
+}));
+
+/** عامة: الصوت — يدعم Range حتى يعمل الشريط على الآيفون. */
+router.get('/api/invite/voice/:notebook', asyncRoute(async (req, res) => {
+  const id = Number(req.params.notebook);
+  if (!Number.isFinite(id) || id <= 0) return res.status(404).end();
+  const row = await db.get('SELECT mime, bytes FROM invite_voice WHERE notebook_id = $1', [id]);
+  if (!row || !row.bytes) return res.status(404).end();
+  const buf = row.bytes;
+  res.set('Content-Type', row.mime || 'audio/webm');
+  res.set('Accept-Ranges', 'bytes');
+  res.set('Cache-Control', 'public, max-age=86400');
+  res.set('X-Content-Type-Options', 'nosniff');
+  const range = String(req.headers.range || '');
+  const mm = /^bytes=(\d*)-(\d*)$/.exec(range);
+  if (mm) {
+    const total = buf.length;
+    let start = mm[1] === '' ? null : Number(mm[1]);
+    let end = mm[2] === '' ? null : Number(mm[2]);
+    if (start === null) { start = Math.max(0, total - (end || 0)); end = total - 1; }
+    else if (end === null || end >= total) end = total - 1;
+    if (start > end || start >= total) {
+      res.status(416).set('Content-Range', `bytes */${total}`).end();
+      return;
+    }
+    res.status(206);
+    res.set('Content-Range', `bytes ${start}-${end}/${total}`);
+    res.end(buf.subarray(start, end + 1));
+    return;
+  }
+  res.end(buf);
 }));
 
 /* ─────────────────────── دفتر التهاني ───────────────────────
