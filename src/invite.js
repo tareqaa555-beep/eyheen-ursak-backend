@@ -723,7 +723,7 @@ router.get('/api/invite/checkin', auth.requireAuth, asyncRoute(async (req, res) 
   if (!nb) return fail(res, 404, 'ما قدرنا نفتح دفترك');
   const q = normAr(req.query.q || '');
   const rows = await db.all(
-    `SELECT id, name, status, headcount, attended_at FROM guests
+    `SELECT id, name, status, headcount, attended_at, referred_by FROM guests
       WHERE notebook_id = $1 ORDER BY attended_at NULLS LAST, name LIMIT 800`,
     [nb.id]
   );
@@ -733,10 +733,12 @@ router.get('/api/invite/checkin', auth.requireAuth, asyncRoute(async (req, res) 
     .map((r) => ({
       id: r.id, name: r.name, status: r.status, headcount: Number(r.headcount || 1),
       attended: Boolean(r.attended_at), attended_at: stamp(r.attended_at),
+      ref: r.referred_by || '',
     }));
   const total = rows.length;
   const attended = rows.filter((r) => r.attended_at).length;
-  res.json({ total, attended, items });
+  const referred = rows.filter((r) => r.referred_by).length;
+  res.json({ total, attended, referred, items });
 }));
 
 /* POST /api/invite/checkin/:id — تسجيل/إلغاء حضور ضيف بالاسم. */
