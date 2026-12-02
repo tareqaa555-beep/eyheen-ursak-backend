@@ -1091,7 +1091,7 @@ function parseImage(dataUrl) {
   const m = raw.match(/^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/);
   if (!m) return null;
   const buf = Buffer.from(m[2].replace(/\s/g, ''), 'base64');
-  if (buf.length < 200 || buf.length > 3 * 1024 * 1024) return null;
+  if (buf.length < 64 || buf.length > 3 * 1024 * 1024) return null;
   return { mime: m[1] === 'image/jpg' ? 'image/jpeg' : m[1], bytes: buf };
 }
 
