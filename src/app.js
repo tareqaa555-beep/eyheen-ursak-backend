@@ -1755,7 +1755,6 @@ app.get('/api/admin/users', requireAdmin, asyncRoute(async (req, res) => {
 /* ─────────────────────────── 404 والأخطاء ─────────────────────────── */
 
 /* ───────────────────────── الدفعة 1c: لوحات وطلبات وصور ───────────────────────── */
-app.use(require('./invitation-artwork').router); /* دعوة العميل المرفوعة — تركيب الصورة في /r و/c و/e قبل extras2 */
 app.use(require('./routes1c').router);
 
 /* ─────────────────── إضافة الصالات والمزوّدين من لوحة الإدارة ─────────────────── */
@@ -2121,6 +2120,7 @@ app.post('/api/jobs/weekly-summary', asyncRoute(async (req, res) => {
 
 /* ميزات «مناسباتك» الإضافية (عروض السعر، المعاينة، الدفتر، الدعوة...) — تُركَّب قبل مسار 404.
    الراوتر يحمل مساراته كاملة (/api/...) مثل routes1c، فيُركَّب بلا بادئة. */
+app.use(require('./invitation-artwork').router); /* دعوة العميل المرفوعة — تركيب الصورة في /r و/c و/e قبل extras2 */
 app.use(require('./extras').router);
 app.use(require('./extras2').router);
 
