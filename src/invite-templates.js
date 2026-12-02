@@ -459,6 +459,19 @@
     // الزخرفة العلوية
     drawPaths(ctx, spec.top, W / 2200, H * 0.045, { stroke: spec.gold, width: W * 0.0045, alpha: 0.95 });
 
+    // صورة الآية بخط الثلث (إن وُجدت) — أعلى الكرت، بلا تمديد
+    var shot = (o.verseImg && o.verseImg.width) ? o.verseImg : null;
+    var verseShift = 0;
+    if (shot) {
+      var maxVW = W * 0.78;
+      var maxVH = H * 0.15;
+      var sc = Math.min(maxVW / shot.width, maxVH / shot.height);
+      var dw = shot.width * sc;
+      var dh = shot.height * sc;
+      ctx.drawImage(shot, W / 2 - dw / 2, H * 0.05, dw, dh);
+      verseShift = dh + u * 2.2;
+    }
+
     ctx.direction = 'rtl';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'alphabetic';
@@ -470,7 +483,7 @@
     if (hasPhoto) {
       var ps = u * 27;
       var px = cx - ps / 2;
-      var py = H * 0.085;
+      var py = H * 0.085 + verseShift;
       var ph = ps * (spec.key === 'wedding' ? 1.16 : 1);
       var shape = PHOTO_SHAPE[spec.key] || 'circle';
       ctx.save();
@@ -489,7 +502,7 @@
       ctx.stroke();
     }
 
-    var y = H * (hasPhoto ? 0.33 : 0.30);
+    var y = H * (hasPhoto ? 0.33 : 0.30) + verseShift;
     var eyebrowSize = u * 3.1;
     ctx.fillStyle = spec.accent;
     ctx.font = '700 ' + eyebrowSize + 'px Tajawal, sans-serif';
@@ -502,7 +515,7 @@
     y += u * 6.2;
 
     // الآية (لو مفعّلة): كتلة بخلفية صلبة، بلا زخرفة تلامس الحروف
-    var verse = verseFor(view);
+    var verse = shot ? '' : verseFor(view);
     if (verse) {
       var verseSize = u * 3.0;
       ctx.direction = 'rtl';
