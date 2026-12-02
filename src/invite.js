@@ -602,7 +602,7 @@ router.get('/r/:token', pageLimiter, asyncRoute(async (req, res) => {
 }));
 
 /* ─────────────────────── صورة الآية (خط الثلث) ─────────────────────── */
-const VERSE_IMG_MAX = 300 * 1024;
+const VERSE_IMG_MAX = 420 * 1024;
 
 router.post('/api/invite/verse-image', auth.requireAuth, asyncRoute(async (req, res) => {
   const nb = await loadNotebook(req.user.id);
