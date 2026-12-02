@@ -1010,7 +1010,8 @@ const formParser = express.urlencoded({ extended: false, limit: '8kb' });
 router.get('/r/:token', pageLimiter, asyncRoute(async (req, res) => {
   const token = String(req.params.token || '').slice(0, 60);
   const g = await db.get(
-    `SELECT g.id, g.name, g.status, g.headcount, n.title, n.occasion, n.event_date, n.slot,
+    `SELECT g.id, g.name, g.status, g.headcount, g.attended_at, n.id AS notebook_id, n.tickets_enabled,
+            n.title, n.occasion, n.event_date, n.slot,
             n.venue_name, n.card_show_place, h.name AS hall_name, h.area AS hall_area,
             inv.occasion_name AS inv_occasion_name, inv.date_text AS inv_date_text,
             inv.time_text AS inv_time_text, inv.place AS inv_place, inv.welcome AS inv_welcome
@@ -1037,6 +1038,15 @@ router.get('/r/:token', pageLimiter, asyncRoute(async (req, res) => {
   const welcome = hasInv ? (g.inv_welcome || '') : '';
   const saved = String(req.query.saved || '') === '1';
   const statusBanner = g.status === 'confirmed'
+  // تذكرة الدخول: رابطها مشتق من المناسبة نفسها، وتظهر لو مفعّلة عند صاحبها.
+  let ticketUrl = null;
+  if (g.tickets_enabled && g.event_date) {
+    try {
+      const tk = require('./tickets');
+      const exp = tk.expiryFor({ event_date: g.event_date });
+      if (exp) ticketUrl = `${PUBLIC_BASE}/t/${tk.ticketToken(g.id, g.notebook_id, exp)}`;
+    } catch (_) { ticketUrl = null; }
+  }
     ? `<div class="ok">✓ حضورك مؤكد${g.headcount > 1 ? ` — ${g.headcount} أشخاص` : ''}. تشرفنا.</div>`
     : g.status === 'declined'
       ? '<div class="warn">سجّلنا اعتذارك، ووصل لصاحب المناسبة. يعوّضها الله خير.</div>'
@@ -1064,6 +1074,8 @@ router.get('/r/:token', pageLimiter, asyncRoute(async (req, res) => {
         <button class="btn ghost" type="submit" name="action" value="no">ما أقدر أوصل</button>
       </form>
       <div class="note">هذه صفحتك الخاصة — ردك ما يشوفه غير صاحب المناسبة، وباقي الضيوف ما يشوفون ردك ولا اسمك.</div>`,
+      ${g.attended_at ? '<div class="ok">✓ تذكرتك انمسحت عند الباب — أهلاً وسهلاً.</div>' : ''}
+      ${ticketUrl ? `<a class="btn main" style="background:#c85d70;color:#fff" href="${H(ticketUrl)}">🎟️ تذكرتي — أظهرها عند الباب</a>` : ''}
   });
 }));
 
