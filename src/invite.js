@@ -883,10 +883,10 @@ html,body{margin:0;padding:0;background:#ece7e1}
     btn.disabled=true;btn.textContent='جاري التجهيز…';
     var go=function(){
       try{
-        var draw=function(img){
+        var draw=function(img,shot){
           try{
             var c=document.createElement('canvas');c.width=px.w;c.height=px.h;
-            INVITE_TPL.poster(c,view,{guest:guest,photo:img||null});
+            INVITE_TPL.poster(c,view,{guest:guest,photo:img||null,verseImg:shot||null});
             var url=c.toDataURL('image/jpeg',0.93);
             var blob=INVITE_TPL.pdfFromJpeg(url.split(',')[1],c.width,c.height,pt[0],pt[1]);
             var name='invitation-${sizeKey}-'+Date.now()+'.pdf';
@@ -897,12 +897,19 @@ html,body{margin:0;padding:0;background:#ece7e1}
             } else save();
           }catch(e){done();alert('ما قدرنا نجهّز الملف — استخدم زر الطباعة واختر «حفظ كـPDF».');}
         };
+        var withVerse=function(photoImg){
+          if(!view.verse_image){draw(photoImg,null);return;}
+          var v=new Image();v.crossOrigin='anonymous';
+          v.onload=function(){draw(photoImg,v);};
+          v.onerror=function(){draw(photoImg,null);};
+          v.src=view.verse_image+'&_='+Date.now();
+        };
         if(view.photo_url){
           var im=new Image();im.crossOrigin='anonymous';
-          im.onload=function(){draw(im);};
-          im.onerror=function(){draw(null);};
+          im.onload=function(){withVerse(im);};
+          im.onerror=function(){withVerse(null);};
           im.src=view.photo_url+'&_='+Date.now();
-        } else draw(null);
+        } else withVerse(null);
       }catch(e){done();}
     };
     if(document.fonts&&document.fonts.load){
