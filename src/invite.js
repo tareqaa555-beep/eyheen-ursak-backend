@@ -111,6 +111,7 @@ async function loadNotebook(userId) {
 async function designOf(notebookId) {
   const row = await db.get('SELECT * FROM invite_design WHERE notebook_id = $1', [notebookId]);
   const ph = await db.get('SELECT updated_at FROM invite_photo WHERE notebook_id = $1', [notebookId]);
+  const tp = await db.get('SELECT updated_at FROM invite_thanks_photo WHERE notebook_id = $1', [notebookId]).catch(() => null);
   const vo = await db.get('SELECT updated_at, secs FROM invite_voice WHERE notebook_id = $1', [notebookId]);
   const vi = await db.get('SELECT updated_at FROM invite_verse_image WHERE notebook_id = $1', [notebookId]).catch(() => null);
   return {
@@ -121,6 +122,8 @@ async function designOf(notebookId) {
     tickets: row ? Boolean(row.tickets) : false,
     photo_url: ph ? `${PUBLIC_BASE}/api/invite/photo/${notebookId}?v=${Date.parse(ph.updated_at) || 0}` : '',
     has_photo: Boolean(ph),
+    thanks_photo_url: tp ? `${PUBLIC_BASE}/api/invite/thanks-photo/${notebookId}?v=${Date.parse(tp.updated_at) || 0}` : '',
+    has_thanks_photo: Boolean(tp),
     thanks_enabled: row ? Boolean(row.thanks_enabled) : true,
     thanks_text: row ? String(row.thanks_text || '') : '',
     thanks_views: row ? Number(row.thanks_views || 0) : 0,
@@ -132,6 +135,19 @@ async function designOf(notebookId) {
     updated_at: row ? stamp(row.updated_at) : null,
   };
 }
+
+/** صورة بديلة أنيقة لصفحة الشكر عندما لا يرفع المضيف صورة */
+const THANKS_PLACEHOLDER = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="600" viewBox="0 0 600 600">' +
+  '<defs><radialGradient id="g" cx="50%" cy="35%" r="75%">' +
+  '<stop offset="0%" stop-color="#f7ece1"/><stop offset="100%" stop-color="#e6cdb4"/></radialGradient></defs>' +
+  '<rect width="600" height="600" fill="url(#g)"/>' +
+  '<circle cx="300" cy="300" r="252" fill="none" stroke="#b08d5b" stroke-width="3" opacity="0.65"/>' +
+  '<circle cx="300" cy="300" r="238" fill="none" stroke="#b08d5b" stroke-width="1.2" opacity="0.45"/>' +
+  '<g fill="#b08d5b" opacity="0.8"><path d="M300 118c10 34 28 52 62 62-34 10-52 28-62 62-10-34-28-52-62-62 34-10 52-28 62-62z"/>' +
+  '<path d="M300 358c10 34 28 52 62 62-34 10-52 28-62 62-10-34-28-52-62-62 34-10 52-28 62-62z" opacity="0.5"/></g>' +
+  '<text x="300" y="316" text-anchor="middle" font-family="Amiri,serif" font-size="58" fill="#8a5a3b">شكراً</text>' +
+  '</svg>');
 
 /** هل مضى يوم المناسبة؟ (بتوقيت صنعاء/عدن) */
 const { validEventDate } = require("./event-date");
@@ -613,7 +629,7 @@ router.get('/r/:token', pageLimiter, asyncRoute(async (req, res) => {
     ).catch(() => {});
   }
   const pageView = thanksMode
-    ? { ...view, occasion_name: 'شكراً لحضوركم', welcome: thanksText }
+    ? { ...view, occasion_name: 'شكراً لحضوركم', welcome: thanksText, photo_url: design.thanks_photo_url || THANKS_PLACEHOLDER }
     : view;
 
   const html = guestDoc(pageView, g, {
@@ -630,6 +646,46 @@ router.get('/r/:token', pageLimiter, asyncRoute(async (req, res) => {
   res.setHeader('Content-Security-Policy',
     `default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; font-src ${FRONTEND_BASE}; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`);
   res.send(html);
+}));
+
+/* ─────────────────────── صورة صفحة الشكر ─────────────────────── */
+
+router.post('/api/invite/thanks-photo', auth.requireAuth, asyncRoute(async (req, res) => {
+  const nb = await loadNotebook(req.user.id);
+  if (!nb) return fail(res, 404, 'ما قدرنا نفتح دفترك');
+  const raw = String((req.body || {}).data || '');
+  const m = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(raw);
+  if (!m) return fail(res, 400, 'أرسل الصورة من الاستوديو (JPG أو PNG)');
+  const mime = m[1];
+  const bytes = Buffer.from(m[2], 'base64');
+  if (!bytes.length) return fail(res, 400, 'الصورة فاضية');
+  if (bytes.length > PHOTO_MAX_BYTES) return fail(res, 413, 'الصورة كبيرة — صغّرها من الاستوديو أولاً');
+  await db.query(
+    `INSERT INTO invite_thanks_photo (notebook_id, mime, bytes, updated_at)
+     VALUES ($1,$2,$3,now())
+     ON CONFLICT (notebook_id) DO UPDATE SET mime = EXCLUDED.mime, bytes = EXCLUDED.bytes, updated_at = now()`,
+    [nb.id, mime, bytes]
+  );
+  const design = await designOf(nb.id);
+  res.json({ ok: true, design, thanks_photo_url: design.thanks_photo_url, message: 'صورة الشكر انحفظت — تطلع بعد يوم المناسبة' });
+}));
+
+router.delete('/api/invite/thanks-photo', auth.requireAuth, asyncRoute(async (req, res) => {
+  const nb = await loadNotebook(req.user.id);
+  if (!nb) return fail(res, 404, 'ما قدرنا نفتح دفترك');
+  await db.query('DELETE FROM invite_thanks_photo WHERE notebook_id = $1', [nb.id]);
+  res.json({ ok: true, has_thanks_photo: false, message: 'انشالت صورة الشكر' });
+}));
+
+router.get('/api/invite/thanks-photo/:notebook', asyncRoute(async (req, res) => {
+  const id = Number(req.params.notebook);
+  if (!Number.isFinite(id) || id <= 0) return res.status(404).end();
+  const row = await db.get('SELECT mime, bytes FROM invite_thanks_photo WHERE notebook_id = $1', [id]).catch(() => null);
+  if (!row || !row.bytes) return res.status(404).end();
+  res.set('Content-Type', row.mime || 'image/jpeg');
+  res.set('Cache-Control', 'public, max-age=3600');
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.end(row.bytes);
 }));
 
 /* ─────────────────────── صورة الآية (خط الثلث) ─────────────────────── */
