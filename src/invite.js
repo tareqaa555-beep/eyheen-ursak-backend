@@ -138,7 +138,7 @@ const { validEventDate } = require("./event-date");
 
 function afterEventDay(eventDate) {
   if (!eventDate) return false;
-  const iso = String(eventDate).slice(0, 10);
+  const iso = (eventDate instanceof Date) ? eventDate.toISOString().slice(0, 10) : String(eventDate).slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return false;
   let today = '';
   try {
@@ -602,7 +602,7 @@ router.get('/r/:token', pageLimiter, asyncRoute(async (req, res) => {
   // بعد يوم المناسبة تتحوّل الدعوة نفسها إلى صفحة شكر (اختياري، افتراضياً مفعّلة).
   const thanksMode = design.thanks_enabled && afterEventDay(g.event_date);
   res.set('X-Inv-Nb', String(g.notebook_id || ''));
-  res.set('X-Inv-Date', String(g.event_date || '').slice(0, 10));
+  res.set('X-Inv-Date', (g.event_date instanceof Date) ? g.event_date.toISOString().slice(0, 10) : String(g.event_date || '').slice(0, 10));
   res.set('X-Inv-Thanks', thanksMode ? '1' : '0');
   const thanksText = design.thanks_text || 'شكراً لحضورك ومشاركتنا الفرح — دعاؤكم وسام لنا.';
   if (thanksMode) {
