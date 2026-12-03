@@ -347,7 +347,16 @@ async function artworkUrlFor(notebookId) {
 router.get('/api/invite/design', auth.requireAuth, asyncRoute(async (req, res) => {
   const nb = await loadNotebook(req.user.id);
   if (!nb) return fail(res, 404, 'ما قدرنا نفتح دفترك');
-  const design = await designOf(nb.id);
+  // ?guest_token= يرجّع تصميم دفتر ذلك الضيف (نفس ما يراه في صفحته) — للتحقق ومعاينة العدّاد
+  let target = nb;
+  if (req.query.guest_token) {
+    const g = await guestByToken(String(req.query.guest_token).slice(0, 60));
+    if (g && g.notebook_id) {
+      const own = await db.get('SELECT * FROM notebooks WHERE id = $1 AND customer_id = $2', [g.notebook_id, req.user.id]);
+      if (own) target = own;
+    }
+  }
+  const design = await designOf(target.id);
   const inv = await inviteSettings(nb);
   res.json({
     design,
