@@ -134,6 +134,8 @@ async function designOf(notebookId) {
 }
 
 /** هل مضى يوم المناسبة؟ (بتوقيت صنعاء/عدن) */
+const { validEventDate } = require("./event-date");
+
 function afterEventDay(eventDate) {
   if (!eventDate) return false;
   const iso = String(eventDate).slice(0, 10);
@@ -384,11 +386,22 @@ async function saveDesign(req, res) {
     verse = v;
   }
   const thanksEnabled = body.thanks_enabled === undefined ? (cur.thanks_enabled !== false) : Boolean(body.thanks_enabled);
-  // تغيير تاريخ المناسبة من الاستوديو (يفتح/يقفل صفحة الشكر)
+  // تغيير تاريخ المناسبة (يفتح/يغلق صفحة الشكر). guest_token اختياري: يطبّق على دفتر ذلك الضيف.
   if (body.event_date !== undefined) {
-    const d = String(body.event_date || '').slice(0, 10);
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return fail(res, 400, 'التاريخ غير صحيح');
-    await db.query('UPDATE notebooks SET event_date = $1 WHERE id = $2', [d, nb.id]);
+    const ed = validEventDate(body.event_date);
+    if (!ed) return fail(res, 400, 'تاريخ غير صحيح — اختر يوماً موجوداً بين 2020-01-01 و2035-12-31');
+    let targetNb = nb.id;
+    if (body.guest_token) {
+      const g = await guestByToken(String(body.guest_token).slice(0, 60));
+      if (g && g.notebook_id) {
+        const own = await db.get(
+          'SELECT id FROM notebooks WHERE id = $1 AND customer_id = $2',
+          [g.notebook_id, req.user.id]
+        );
+        if (own) targetNb = own.id;
+      }
+    }
+    await db.query('UPDATE notebooks SET event_date = $1 WHERE id = $2', [ed, targetNb]);
   }
   const thanksText = body.thanks_text === undefined
     ? String(cur.thanks_text || '')
@@ -1182,4 +1195,4 @@ router.get('/api/invite/studio', auth.requireAuth, asyncRoute(async (req, res) =
   });
 }));
 
-module.exports = { router, generateReminders, PUBLIC_BASE };
+module.exports = { router, generateReminders, PUBLIC_BASE, validEventDate };
