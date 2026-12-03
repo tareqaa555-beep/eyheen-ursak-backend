@@ -601,6 +601,9 @@ router.get('/r/:token', pageLimiter, asyncRoute(async (req, res) => {
 
   // بعد يوم المناسبة تتحوّل الدعوة نفسها إلى صفحة شكر (اختياري، افتراضياً مفعّلة).
   const thanksMode = design.thanks_enabled && afterEventDay(g.event_date);
+  res.set('X-Inv-Nb', String(g.notebook_id || ''));
+  res.set('X-Inv-Date', String(g.event_date || '').slice(0, 10));
+  res.set('X-Inv-Thanks', thanksMode ? '1' : '0');
   const thanksText = design.thanks_text || 'شكراً لحضورك ومشاركتنا الفرح — دعاؤكم وسام لنا.';
   if (thanksMode) {
     await db.query(
